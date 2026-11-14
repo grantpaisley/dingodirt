@@ -29,7 +29,7 @@ database and server-side auth.
 2. Copy the connection string into `apps/site/.env.local` as `DATABASE_URL`.
 3. Create the tables:
    ```bash
-   cd ~/Desktop/Projects/dingodirt/apps/site && npx drizzle-kit push
+   cd ~/Dev/Dingo/code/dingodirt/apps/site && npx drizzle-kit push
    ```
 4. Make yourself admin (Neon SQL editor):
    ```sql
