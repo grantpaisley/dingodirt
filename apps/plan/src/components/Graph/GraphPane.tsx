@@ -894,7 +894,7 @@ export function GraphPane({
                                     key={z.zone}
                                     title={`Zone ${z.zone} — ${z.label}: ${from}–${to} bpm (max HR ${maxHr}, in Settings)`}
                                     style={{
-                                        background: z.color, color: '#1a1810',
+                                        background: z.color, color: z.ink,
                                         fontSize: 9, fontWeight: 600, lineHeight: '14px',
                                         padding: '0 4px', borderRadius: 2,
                                     }}

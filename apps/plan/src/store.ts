@@ -144,11 +144,13 @@ export function trackLineGrowth(zoom: number, growth: number): number {
 /// is a 10% band of maximum heart rate, from 50%.
 export const DEFAULT_MAX_HR = 180
 export const HR_ZONES = [
-    { zone: 1, label: 'Warm up', from: 0.5, color: '#a6a6a6' },
-    { zone: 2, label: 'Easy', from: 0.6, color: '#3b97f3' },
-    { zone: 3, label: 'Aerobic', from: 0.7, color: '#82c91e' },
-    { zone: 4, label: 'Threshold', from: 0.8, color: '#f98925' },
-    { zone: 5, label: 'Maximum', from: 0.9, color: '#d32020' },
+    // `ink` is the text colour that reads on the zone colour (4.5:1 or more;
+    // dark ink on the zone-5 red was 3.38:1 in the rendered contrast sweep).
+    { zone: 1, label: 'Warm up', from: 0.5, color: '#a6a6a6', ink: '#1a1810' },
+    { zone: 2, label: 'Easy', from: 0.6, color: '#3b97f3', ink: '#1a1810' },
+    { zone: 3, label: 'Aerobic', from: 0.7, color: '#82c91e', ink: '#1a1810' },
+    { zone: 4, label: 'Threshold', from: 0.8, color: '#f98925', ink: '#1a1810' },
+    { zone: 5, label: 'Maximum', from: 0.9, color: '#d32020', ink: '#ffffff' },
 ] as const
 
 /** The zone (0-based index into HR_ZONES) for a heart rate. Below zone 1

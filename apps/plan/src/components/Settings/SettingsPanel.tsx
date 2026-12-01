@@ -171,7 +171,7 @@ function HrZoneEditor() {
                             style={{
                                 flex: 1, textAlign: 'center', fontSize: 9, lineHeight: 1.3,
                                 padding: '3px 0', borderRadius: 3,
-                                background: z.color, color: '#1a1810',
+                                background: z.color, color: z.ink,
                             }}
                         >
                             <b>Z{z.zone}</b><br />{from}+

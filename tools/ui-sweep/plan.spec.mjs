@@ -48,7 +48,7 @@ const LIST_VIEWS = ['Map area', 'Places', 'Tracks', 'Packs', 'Basket'];
 const TOOL_PANES = [
   ['track-types', 'Track types'], ['layers', 'Map layers'], ['heatmap-style', 'Heatmap style'],
   ['colour', 'Colour tracks by'], ['view-options', 'View options'], ['filters', 'Filter by HR'],
-  ['colour-scale', 'Colour scale boundaries'],
+  ['settings', 'Settings — track lines'],
 ];
 const SIZES = { desktop: { width: 1280, height: 800 }, laptop: { width: 1024, height: 640 } };
 
