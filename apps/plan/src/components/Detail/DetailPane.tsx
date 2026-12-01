@@ -1,8 +1,9 @@
-import { useRide, useRidesByIds, usePhotos, updateRideMode, updateRide, useFolders, createFolder, assignToFolder, useLabels, createLabel, createLabelSet, assignLabel, setRideNameSource, renameRide, deleteRides, previewDeleteRides, NAME_VARIANT_LABELS, RIDE_MODES, SERVER_BASE, type PhotoSummary, type NameVariant, type RideDetail, type DeleteOutcome } from '../../api/hooks'
+import { useRide, useRidesByIds, usePhotos, fetchRidePoints, updateRideMode, updateRide, useFolders, createFolder, assignToFolder, useLabels, createLabel, createLabelSet, assignLabel, setRideNameSource, renameRide, deleteRides, previewDeleteRides, NAME_VARIANT_LABELS, RIDE_MODES, SERVER_BASE, type PhotoSummary, type NameVariant, type RideDetail, type DeleteOutcome } from '../../api/hooks'
 import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
-import { PackageMinus, PackagePlus, Trash2 } from 'lucide-react'
+import { Download, ExternalLink, PackageMinus, PackagePlus, Trash2 } from 'lucide-react'
 import { useBasket, useSettings, type RideMode } from '../../store'
+import { downloadText, googleMapsUrl, safeFileName, toGpx, toKml, type ExportTrack, type GoogleTravelMode } from '../../export/trackFiles'
 import { OwnerPicker } from '../OwnerPicker'
 import { ConfirmPanel } from '../ConfirmPanel'
 
@@ -327,6 +328,138 @@ function BasketButton({ rideId }: { rideId: string }) {
             {inBasket ? <PackageMinus size={14} /> : <PackagePlus size={14} />}
             {inBasket ? 'Remove from basket' : 'Add to basket'}
         </button>
+    )
+}
+
+/** A combined file past this many tracks is the export basket's job — each
+ *  track is one points request to the daemon. */
+const MAX_EXPORT_TRACKS = 200
+
+/** Google's travel mode for a Plan ride mode (none = Google's own default). */
+const GOOGLE_TRAVEL_MODE: Record<string, GoogleTravelMode | undefined> = {
+    adv: 'driving',
+    enduro: 'driving',
+    mtb: 'bicycling',
+}
+
+/** Download the track (or the whole selection as one file) as GPX or KML, or
+ *  open a single track in Google Maps. The files carry the cleaned line Plan
+ *  draws; the Google link is a road route through the track's key points. */
+function TrackExport({ rides }: {
+    rides: { id: string, name: string, color?: string | null, mode?: string }[]
+}) {
+    const queryClient = useQueryClient()
+    const [busy, setBusy] = useState<string | null>(null)
+    const [error, setError] = useState<string | null>(null)
+    const many = rides.length > 1
+    const tooMany = rides.length > MAX_EXPORT_TRACKS
+
+    // One request at a time, through the same cache the profile graph fills.
+    const load = async (): Promise<ExportTrack[]> => {
+        const tracks: ExportTrack[] = []
+        for (const [i, r] of rides.entries()) {
+            if (many) setBusy(`Reading track ${i + 1} of ${rides.length}…`)
+            const points = await queryClient.fetchQuery({
+                queryKey: ['ridePoints', r.id],
+                queryFn: () => fetchRidePoints(r.id),
+                staleTime: 5 * 60 * 1000,
+            })
+            if (points.length > 0) tracks.push({ name: r.name, color: r.color, points })
+        }
+        if (tracks.length === 0) throw new Error('No track points to export')
+        return tracks
+    }
+
+    const run = async (work: () => Promise<void>) => {
+        setError(null)
+        setBusy('Working…')
+        try {
+            await work()
+        } catch (e) {
+            setError(e instanceof Error ? e.message : String(e))
+        } finally {
+            setBusy(null)
+        }
+    }
+
+    const baseName = many ? `Dingo Plan ${rides.length} tracks` : safeFileName(rides[0]?.name ?? '')
+
+    const saveGpx = () => run(async () => {
+        downloadText(`${baseName}.gpx`, 'application/gpx+xml', toGpx(await load()))
+    })
+    const saveKml = () => run(async () => {
+        downloadText(`${baseName}.kml`, 'application/vnd.google-earth.kml+xml',
+            toKml(await load(), many ? baseName : undefined))
+    })
+    const openGoogle = () => {
+        // Open the tab inside the click, or the browser blocks it as a popup
+        // once the points request has finished.
+        const tab = window.open('about:blank', '_blank')
+        if (tab) tab.opener = null
+        run(async () => {
+            try {
+                const [track] = await load()
+                const url = googleMapsUrl(track.points, GOOGLE_TRAVEL_MODE[rides[0].mode ?? ''])
+                if (!url) throw new Error('The track is too short for directions')
+                if (tab) tab.location.href = url
+                else window.location.assign(url)
+            } catch (e) {
+                tab?.close()
+                throw e
+            }
+        })
+    }
+
+    const disabled = busy !== null || tooMany
+    const icon = { verticalAlign: -2, marginRight: 5 } as const
+    return (
+        <div className="detail-section" style={{ marginTop: 16 }}>
+            <div className="detail-label">{many ? `Export all ${rides.length}` : 'Export track'}</div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 4 }}>
+                <button
+                    className="export-btn"
+                    disabled={disabled}
+                    onClick={saveGpx}
+                    title={many
+                        ? 'One GPX file with every selected track — for Garmin, Strava, OsmAnd and most GPS apps'
+                        : 'The track as a GPX file — for Garmin, Strava, OsmAnd and most GPS apps'}
+                >
+                    <Download size={13} style={icon} />GPX
+                </button>
+                <button
+                    className="export-btn"
+                    disabled={disabled}
+                    onClick={saveKml}
+                    title="A KML file — opens in Google Earth, and imports into Google My Maps with the exact line"
+                >
+                    <Download size={13} style={icon} />KML
+                </button>
+                {!many && (
+                    <button
+                        className="export-btn"
+                        disabled={disabled}
+                        onClick={openGoogle}
+                        title={'Open Google Maps directions through the start, the end and 9 key points of the track.\n'
+                            + 'Google picks its own roads between them — use GPX or KML for the exact line.'}
+                    >
+                        <ExternalLink size={13} style={icon} />Google Maps
+                    </button>
+                )}
+            </div>
+            {busy && busy !== 'Working…' && (
+                <div className="detail-label" style={{ marginTop: 6 }}>{busy}</div>
+            )}
+            {tooMany && (
+                <div className="detail-label" style={{ marginTop: 6 }}>
+                    More than {MAX_EXPORT_TRACKS} tracks — add them to the basket and use Export.
+                </div>
+            )}
+            {error && (
+                <div className="detail-label" style={{ marginTop: 6, color: 'var(--dd-status-bad)' }}>
+                    {error}
+                </div>
+            )}
+        </div>
     )
 }
 
@@ -680,6 +813,14 @@ export function DetailPane({ selectedIds, hoveredId, onSelect }: DetailPaneProps
                     </div>
                 </div>
 
+                <TrackExport
+                    rides={selectedRides.map(r => ({
+                        id: r.id,
+                        name: r.name || formatDate(r.started_at),
+                        mode: r.mode,
+                    }))}
+                />
+
                 <DeleteTracks
                     rideIds={selectedIds}
                     onDeleted={() => afterDelete(selectedIds)}
@@ -874,7 +1015,7 @@ export function DetailPane({ selectedIds, hoveredId, onSelect }: DetailPaneProps
                 <div className="detail-section" style={{ marginTop: 8 }}>
                     <div className="detail-label">Heart Rate</div>
                     <div className="detail-value">
-                        Avg {ride.avg_hr || '—'} / Max {ride.max_hr || '—'} bpm
+                        Avg {ride.avg_hr ? Math.round(ride.avg_hr) : '—'} / Max {ride.max_hr || '—'} bpm
                     </div>
                 </div>
             )}
@@ -969,6 +1110,15 @@ export function DetailPane({ selectedIds, hoveredId, onSelect }: DetailPaneProps
                 </div>
             )}
 
+            <TrackExport
+                rides={[{
+                    id: ride.id,
+                    name: ride.name || formatDate(ride.started_at),
+                    color: ride.color,
+                    mode: ride.mode,
+                }]}
+            />
+
             <BasketButton rideId={ride.id} />
 
             {/* Photos taken on this ride */}
@@ -996,9 +1146,10 @@ function formatDuration(seconds: number | null): string {
     return hours > 0 ? `${hours}h ${mins}m` : `${mins}m`
 }
 
-function formatSpeed(speedMs: number | null): string {
-    if (!speedMs) return '—'
-    // Convert m/s to km/h
-    return `${(speedMs * 3.6).toFixed(1)} km/h`
+/** Ride summary speeds are stored in km/h (rides.avg_speed_kmh /
+ *  max_speed_kmh). Only the per-point series is in m/s. */
+function formatSpeed(speedKmh: number | null): string {
+    if (!speedKmh) return '—'
+    return `${speedKmh.toFixed(1)} km/h`
 }
 

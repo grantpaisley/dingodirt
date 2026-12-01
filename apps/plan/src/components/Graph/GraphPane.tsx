@@ -16,7 +16,8 @@ import {
 } from 'chart.js'
 import zoomPlugin from 'chartjs-plugin-zoom'
 import { Line } from 'react-chartjs-2'
-import { useAllRidePoints, type RidePoint } from '../../api/hooks'
+import { useAllRidePoints, type Bounds, type RidePoint } from '../../api/hooks'
+import { useSettings, HR_ZONES, hrZoneIndex } from '../../store'
 
 // Register Chart.js components
 ChartJS.register(
@@ -44,6 +45,9 @@ interface GraphPaneProps {
     /** Map → profile: hovering a selected track on the map moves a cursor
      *  line here (lon/lat resolved to the nearest ride point) */
     mapCursor?: { rideId: string, lon: number, lat: number } | null
+    /** The map's viewport — the profile shows the part of each track inside
+     *  it by default ("In view"), or the whole track ("Full track") */
+    bounds?: Bounds | null
 }
 
 export interface CursorInfo {
@@ -65,6 +69,9 @@ const HR_COLOR = '#ff6b6b'
 const HR_COLOR_FADED = 'rgba(255, 107, 107, 0.3)'
 const SPEED_COLOR = '#4ecdc4'
 const SPEED_COLOR_FADED = 'rgba(78, 205, 196, 0.3)'
+
+/** '#rrggbb' of the heart-rate zone a reading falls in. */
+const hrZoneColor = (bpm: number, maxHr: number): string => HR_ZONES[hrZoneIndex(bpm, maxHr)].color
 
 type XAxisMode = 'distance' | 'time'
 
@@ -114,7 +121,51 @@ function processRidePoints(points: RidePoint[]): ProcessedRideData['points'] {
         })
     }
 
+    smoothSpeed(result)
     return result
+}
+
+/** Width of the speed moving-average window, in seconds (centred). */
+const SPEED_WINDOW_S = 60
+
+/** Replace each point's speed with a moving average, in place.
+ *
+ *  The per-point speed is noisy (GPS jitter, lone 200 km/h spikes), so the
+ *  line read as a comb. The average is the distance covered over the time
+ *  taken inside a window centred on the point — a true average speed, and
+ *  correct for tracks whose points are unevenly spaced in time. Tracks with
+ *  no timestamps fall back to a mean over the 3 points on each side. */
+function smoothSpeed(points: ProcessedRideData['points']): void {
+    const n = points.length
+    if (n < 3) return
+    const raw = points.map(p => p.speed)
+    const timed = points[n - 1].elapsedTime > points[0].elapsedTime
+    const half = SPEED_WINDOW_S / 2
+    let i = 0
+    let j = 0
+    for (let k = 0; k < n; k++) {
+        if (raw[k] == null) continue // no reading stays no reading
+        if (timed) {
+            const t = points[k].elapsedTime
+            while (i < k && points[i].elapsedTime < t - half) i++
+            if (j < k) j = k
+            while (j + 1 < n && points[j + 1].elapsedTime <= t + half) j++
+            const seconds = points[j].elapsedTime - points[i].elapsedTime
+            // A window with one point (sparse sampling) keeps its reading,
+            // which is already an average over the gap to its neighbour.
+            if (seconds > 0) {
+                points[k].speed = ((points[j].distance - points[i].distance) / seconds) * 3600
+            }
+        } else {
+            let sum = 0
+            let count = 0
+            for (let m = Math.max(0, k - 3); m <= Math.min(n - 1, k + 3); m++) {
+                const v = raw[m]
+                if (v != null) { sum += v; count++ }
+            }
+            points[k].speed = sum / count
+        }
+    }
 }
 
 function haversineDistance(lat1: number, lon1: number, lat2: number, lon2: number): number {
@@ -125,6 +176,14 @@ function haversineDistance(lat1: number, lon1: number, lat2: number, lon2: numbe
         Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
         Math.sin(dLon / 2) ** 2
     return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
+}
+
+/** The next 1 / 2 / 5 × 10ⁿ at or above a raw tick spacing. */
+function roundStep(raw: number): number {
+    if (!(raw > 0)) return 1
+    const pow = 10 ** Math.floor(Math.log10(raw))
+    const unit = raw / pow
+    return (unit <= 1 ? 1 : unit <= 2 ? 2 : unit <= 5 ? 5 : 10) * pow
 }
 
 function formatTime(seconds: number): string {
@@ -143,10 +202,15 @@ export function GraphPane({
     onResize,
     onCursorChange,
     mapCursor,
+    bounds,
 }: GraphPaneProps) {
     const resizing = useRef(false)
     const chartRef = useRef<Chart<'line'> | null>(null)
     const [xAxisMode, setXAxisMode] = useState<XAxisMode>('distance')
+    // Which part of each track the profile shows: the part on the map
+    // (default) or the whole track.
+    const [range, setRange] = useState<'view' | 'full'>('view')
+    const maxHr = useSettings(s => s.maxHr)
     const [showElevation, setShowElevation] = useState(true)
     const [showHR, setShowHR] = useState(true)
     const [showSpeed, setShowSpeed] = useState(true)
@@ -181,6 +245,44 @@ export function GraphPane({
         }))
     }, [allRidePoints])
 
+    // "In view": each track cut to the stretch between its first and its last
+    // point inside the map viewport (one stretch, so a track that leaves the
+    // map and comes back keeps the part between). A track with no point on
+    // the map drops out; when NO selected track is on the map the profile
+    // falls back to the full tracks and says so. x values stay absolute, so
+    // the axis reads the real km / time of the stretch.
+    const { shownData, viewKey, offMap } = useMemo(() => {
+        if (range === 'full' || !bounds || processedData.length === 0) {
+            return { shownData: processedData, viewKey: 'full', offMap: false }
+        }
+        const spans = processedData.map(ride => {
+            let first = -1
+            let last = -1
+            for (let i = 0; i < ride.points.length; i++) {
+                const p = ride.points[i]
+                if (p.lon >= bounds.minLon && p.lon <= bounds.maxLon
+                    && p.lat >= bounds.minLat && p.lat <= bounds.maxLat) {
+                    if (first < 0) first = i
+                    last = i
+                }
+            }
+            return { first, last }
+        })
+        if (spans.every(sp => sp.first < 0)) {
+            return { shownData: processedData, viewKey: 'off-map', offMap: true }
+        }
+        return {
+            shownData: processedData.map((ride, r) => {
+                const { first, last } = spans[r]
+                // One point of context each side, so the line runs to the map edge
+                const points = first < 0 ? [] : ride.points.slice(Math.max(0, first - 1), last + 2)
+                return { rideId: ride.rideId, points }
+            }),
+            viewKey: spans.map(sp => `${sp.first}-${sp.last}`).join(','),
+            offMap: false,
+        }
+    }, [processedData, bounds, range])
+
     // Interpolate value at a given x position
     const interpolateValue = useCallback((
         points: ProcessedRideData['points'],
@@ -213,13 +315,30 @@ export function GraphPane({
 
     const xField: 'distance' | 'elapsedTime' = xAxisMode === 'distance' ? 'distance' : 'elapsedTime'
 
+    // Top of the speed axis, from the data. A fixed 80 km/h cut the line off
+    // for every road section of a motorbike ride (highway speed is 100-110),
+    // so only the slow dips showed. The 99.5th percentile keeps a lone GPS
+    // spike (200+ km/h) from flattening the rest of the line.
+    const speedAxisMax = useMemo(() => {
+        const speeds: number[] = []
+        for (const ride of shownData) {
+            for (const p of ride.points) if (p.speed != null) speeds.push(p.speed)
+        }
+        if (speeds.length === 0) return 80
+        speeds.sort((a, b) => a - b)
+        const p995 = speeds[Math.floor((speeds.length - 1) * 0.995)]
+        return Math.max(40, Math.ceil((p995 * 1.1) / 20) * 20)
+    }, [shownData])
+
     // Full-resolution {x, y} datasets — every cleaned point is plotted (the
     // old version resampled onto a 0.5–5 km grid, which flattened every
     // pitch). The decimation plugin (LTTB) keeps drawing fast zoomed out and
     // re-decimates per visible range, so zooming in reveals full detail.
     const chartData = useMemo(() => {
-        if (processedData.length === 0) return { datasets: [] }
+        if (shownData.length === 0) return { datasets: [] }
 
+        // p0/p1 of a line segment, as Chart.js hands them to segment styles
+        type SegmentCtx = { p0: { parsed: { y: number | null } }, p1: { parsed: { y: number | null } } }
         type Dataset = {
             label: string
             data: { x: number, y: number }[]
@@ -229,15 +348,16 @@ export function GraphPane({
             yAxisID: string
             pointRadius: number
             borderWidth: number
-            borderDash?: number[]
+            segment?: { borderColor: (ctx: SegmentCtx) => string }
             fill?: boolean | string
             rideId: string
             order?: number
         }
         const datasets: Dataset[] = []
 
-        processedData.forEach((ride, rideIndex) => {
-            const rideLabel = processedData.length > 1 ? `Ride ${rideIndex + 1}` : 'Ride'
+        shownData.forEach((ride, rideIndex) => {
+            if (ride.points.length === 0) return // not on the map ("In view")
+            const rideLabel = shownData.length > 1 ? `Ride ${rideIndex + 1}` : 'Ride'
             const isHovered = hoveredRideId === ride.rideId
             const hasSomeHovered = hoveredRideId !== null
 
@@ -267,11 +387,18 @@ export function GraphPane({
             if (showHR) {
                 const data = series('hr')
                 if (data.length > 0) {
+                    const faded = hasSomeHovered && !isHovered
                     datasets.push({
                         label: `${rideLabel} HR`,
                         data,
                         parsing: false,
-                        borderColor: hasSomeHovered && !isHovered ? HR_COLOR_FADED : HR_COLOR,
+                        borderColor: faded ? HR_COLOR_FADED : HR_COLOR,
+                        // Each stretch of the line takes its heart-rate
+                        // zone's colour (the five Garmin zones, from max HR)
+                        segment: {
+                            borderColor: (ctx: SegmentCtx) =>
+                                hrZoneColor(((ctx.p0.parsed.y ?? 0) + (ctx.p1.parsed.y ?? 0)) / 2, maxHr) + (faded ? '4d' : ''),
+                        },
                         backgroundColor: 'transparent',
                         yAxisID: 'yHR',
                         pointRadius: 0,
@@ -293,8 +420,9 @@ export function GraphPane({
                         backgroundColor: 'transparent',
                         yAxisID: 'ySpeed',
                         pointRadius: 0,
+                        // Solid: dashes over a dense, noisy series read as
+                        // gaps in the data (colour already tells it from HR)
                         borderWidth: isHovered ? 2.5 : 1.5,
-                        borderDash: [5, 5],
                         rideId: ride.rideId,
                         order: 0,
                     })
@@ -303,7 +431,7 @@ export function GraphPane({
         })
 
         return { datasets }
-    }, [processedData, xField, showElevation, showHR, showSpeed, hoveredRideId])
+    }, [shownData, xField, showElevation, showHR, showSpeed, hoveredRideId, maxHr])
 
     function findNearestPoint(
         points: ProcessedRideData['points'],
@@ -431,6 +559,19 @@ export function GraphPane({
             scales: {
                 x: {
                     type: 'linear' as const,
+                    // End the axis at the data, not at the next round tick —
+                    // an in-view stretch should fill the pane. Chart.js then
+                    // counts its ticks from the first data value (37.8, 39.8…),
+                    // so the ticks are rebuilt on round values inside the range.
+                    bounds: 'data' as const,
+                    afterBuildTicks: (axis: { min: number, max: number, ticks: { value: number }[] }) => {
+                        const step = roundStep((axis.max - axis.min) / 10)
+                        const ticks: { value: number }[] = []
+                        for (let v = Math.ceil(axis.min / step) * step; v <= axis.max; v += step) {
+                            ticks.push({ value: v })
+                        }
+                        if (ticks.length > 0) axis.ticks = ticks
+                    },
                     title: {
                         display: true,
                         text: xAxisMode === 'distance' ? 'Distance (km)' : 'Time',
@@ -466,13 +607,15 @@ export function GraphPane({
                 },
                 ySpeed: {
                     type: 'linear' as const,
-                    display: showSpeed && !showHR, // Only show if HR is hidden
+                    // Always shown with the line — a line with no scale
+                    // cannot be read (it used to hide whenever HR was on)
+                    display: showSpeed,
                     position: 'right' as const,
                     title: { display: true, text: 'Speed (km/h)', color: SPEED_COLOR },
                     ticks: { color: SPEED_COLOR },
                     grid: { drawOnChartArea: false },
                     min: 0,
-                    max: 80,
+                    max: speedAxisMax,
                 },
             },
             onHover: (
@@ -522,7 +665,7 @@ export function GraphPane({
                 onCursorChange?.(pinnedCursor.current ?? info)
             },
         }
-    }, [xAxisMode, xField, showElevation, showHR, showSpeed, chartData, processedData,
+    }, [xAxisMode, xField, showElevation, showHR, showSpeed, speedAxisMax, chartData, processedData,
         interpolateValue, cursorInfoAt, reportCursor, onCursorChange, hoveredRideId])
 
     // Leaving the pane clears the transient cursor (a pinned one stays)
@@ -541,6 +684,13 @@ export function GraphPane({
         setIsZoomed(false)
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [selectionKey])
+
+    // A new stretch of track (the map moved, or In view / Full track changed)
+    // is new data: a zoom into the old stretch no longer means anything.
+    useEffect(() => {
+        chartRef.current?.resetZoom()
+        setIsZoomed(false)
+    }, [viewKey])
 
     const handleResetZoom = useCallback(() => {
         chartRef.current?.resetZoom()
@@ -704,6 +854,58 @@ export function GraphPane({
                     <option value="time">Time</option>
                 </select>
 
+                {/* Which part of the track: the part on the map, or all of it */}
+                <div style={{ display: 'flex' }}>
+                    {([['view', 'In view', 'Show the part of the track that is on the map'],
+                        ['full', 'Full track', 'Show the whole track']] as const).map(([value, label, title], i) => (
+                        <button
+                            key={value}
+                            onClick={() => setRange(value)}
+                            title={title}
+                            style={{
+                                background: range === value ? 'var(--dd-toggle-fill)' : 'transparent',
+                                color: range === value ? 'var(--dd-on-toggle)' : 'var(--text-secondary)',
+                                border: '1px solid var(--border-color)',
+                                borderLeftWidth: i === 0 ? 1 : 0,
+                                borderRadius: i === 0 ? '4px 0 0 4px' : '0 4px 4px 0',
+                                padding: '2px 8px',
+                                fontSize: 11,
+                                cursor: 'pointer',
+                            }}
+                        >
+                            {label}
+                        </button>
+                    ))}
+                </div>
+                {offMap && (
+                    <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                        Not on the map — full track shown
+                    </span>
+                )}
+
+                {/* Heart-rate zone key (the HR line takes its zone's colour) */}
+                {showHR && (
+                    <div style={{ display: 'flex', gap: 2 }}>
+                        {HR_ZONES.map((z, i) => {
+                            const from = Math.round(maxHr * z.from)
+                            const to = i < HR_ZONES.length - 1 ? Math.round(maxHr * HR_ZONES[i + 1].from) - 1 : maxHr
+                            return (
+                                <span
+                                    key={z.zone}
+                                    title={`Zone ${z.zone} — ${z.label}: ${from}–${to} bpm (max HR ${maxHr}, in Settings)`}
+                                    style={{
+                                        background: z.color, color: z.ink,
+                                        fontSize: 9, fontWeight: 600, lineHeight: '14px',
+                                        padding: '0 4px', borderRadius: 2,
+                                    }}
+                                >
+                                    Z{z.zone}
+                                </span>
+                            )
+                        })}
+                    </div>
+                )}
+
                 {isZoomed && (
                     <button
                         onClick={handleResetZoom}
@@ -759,7 +961,7 @@ export function GraphPane({
                                     </span>
                                     {showHR && (
                                         <span>
-                                            <span style={{ color: HR_COLOR }}>{v.hr?.toFixed(0) ?? '-'}</span>
+                                            <span style={{ color: v.hr != null ? hrZoneColor(v.hr, maxHr) : HR_COLOR }}>{v.hr?.toFixed(0) ?? '-'}</span>
                                             <span style={{ color: '#666' }}> bpm</span>
                                         </span>
                                     )}
