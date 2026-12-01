@@ -128,6 +128,7 @@ function App() {
               onResize={handleGraphResize}
               onCursorChange={setGraphCursor}
               mapCursor={mapCursor}
+              bounds={mapBounds}
             />
           </div>
         </main>

@@ -10,7 +10,7 @@ import { useRides, useAllRidePoints, usePhotos, useHeatmap, usePois, useAreas, u
 import { MapToolbar } from './MapToolbar'
 import { buildHeatmapLayers, HEAT_COLORS, type HeatPath } from './heatmapLayers'
 import { getPoiIconAtlas, POI_CATEGORY_META, type PoiIconAtlas } from './poiIcons'
-import { useSettings, useBasket, useUiState, rideMatchesFilters, rideMatchesSearch, scaleColor, stopsToPercents, gradientCss, hexToRgb, MODE_COLORS, MODE_COLORS_BRIGHT, COVERAGE_SHAPE_COLORS, HEAT_COLOR_DEFAULTS, effectiveLayerState, type RideMode, type BaseStyle, type MarkPreviewPoint, type PackPreview, type PoiCategory, type TrackClass } from '../../store'
+import { useSettings, useBasket, useUiState, rideMatchesFilters, rideMatchesSearch, scaleColor, stopsToPercents, gradientCss, hexToRgb, trackLineGrowth, MODE_COLORS, MODE_COLORS_BRIGHT, COVERAGE_SHAPE_COLORS, HEAT_COLOR_DEFAULTS, effectiveLayerState, type RideMode, type BaseStyle, type MarkPreviewPoint, type PackPreview, type PoiCategory, type TrackClass } from '../../store'
 import { inverseMask } from './maskGeometry'
 import { MAPTILER_KEY, BUILTIN_STYLE_URLS, resolveBaseStyle, styleOverlaysFor } from '../../mapStyles'
 import { setMapInstance } from './mapRegistry'
@@ -183,8 +183,13 @@ function groundIsLight(m: maplibregl.Map): boolean | null {
 const PACK_MASK_IDS = ['pack-mask-lower', 'pack-mask-strava'] as const
 // Selected-track casing per ground (module constants: stable identities for
 // the layer memo's deps).
-const CASING_ON_DARK: RGBA = [255, 255, 255, 230]
-const CASING_ON_LIGHT: RGBA = [38, 32, 18, 220]
+/** The boundary of a selected track is a shade of its own line colour:
+ *  darker on a light ground. On a dark ground a darker edge would vanish, so
+ *  there the same share goes towards white. */
+const edgeShade = (c: readonly number[], share: number, lightGround: boolean): RGBA =>
+    lightGround
+        ? [c[0] * (1 - share), c[1] * (1 - share), c[2] * (1 - share), 255]
+        : [c[0] + (255 - c[0]) * share, c[1] + (255 - c[1]) * share, c[2] + (255 - c[2]) * share, 255]
 const EMPTY_FEATURES: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] }
 /** Masked-out ground reads as the app's empty background, not as black. */
 const MASK_COLOR = '#0f0f1a'
@@ -328,6 +333,7 @@ export function MapView({ selectedIds, hoveredId, onSelect, onHover, onBoundsCha
         dateFrom, dateTo,
         focusMode,
         dimmedOpacity,
+        trackLine,
         autoZoom,
         showPhotos: rawShowPhotos,
         showHeatmap: rawShowHeatmap, showStravaRide: rawShowStravaRide,
@@ -575,16 +581,14 @@ export function MapView({ selectedIds, hoveredId, onSelect, onHover, onBoundsCha
         if (basketIds.length > 0) return new Set(basketIds)
         return null
     }, [selectedIds, searchQuery, rides, basketIds, pillMatchedIds])
-    // The dim slider is tuned for a dark ground, where an alpha-0.2 wash
-    // still reads as a darker line against near-black. On a light ground
-    // the same wash fades into the paper — and the basemap's own roads are
-    // coloured lines competing with it — so the slider's range is lifted:
-    // 0 → 0.6, 1 → 1 (measured: 0.5 was still lost among the roads). The
-    // slider keeps its meaning (fainter to the left) without a dead zone;
-    // the selection itself stays unmistakable through its casing + width.
-    const dimAlpha = Math.round(255 * (lightGround ? 0.6 + 0.4 * dimmedOpacity : dimmedOpacity))
-    // Selected-track casing: white pops on a dark ground, ink on a light one.
-    const selectedCasing = lightGround ? CASING_ON_LIGHT : CASING_ON_DARK
+    // The dim value draws as stored, on every ground (it used to be lifted
+    // to 0.6–1 on a light ground). A faint wash is safe now: the track under
+    // the pointer comes back to full strength and takes the selected look.
+    const dimAlpha = Math.round(255 * dimmedOpacity)
+    // All track widths are pixels at z10 and grow together to ×zoomGrowth by
+    // z16. Quantised so a zoom gesture rebuilds the layers a few times, not
+    // on every frame (the factor is a layer uniform, not a per-vertex value).
+    const lineGrow = Math.round(trackLineGrowth(viewState.zoom, trackLine.zoomGrowth) * 20) / 20
 
     // Direction chevrons along ride tracks (both mode-coloured and gradient
     // views). White with a dark outline so they read on any track colour.
@@ -955,13 +959,12 @@ export function MapView({ selectedIds, hoveredId, onSelect, onHover, onBoundsCha
                 id: 'gradient-layer',
                 data: gradientSegments,
                 pickable: true,
-                getWidth: (d: typeof gradientSegments[0]) => {
-                    if (selectedIds.includes(d.rideId)) return 5
-                    if (hoveredId === d.rideId) return 4
-                    return 3
-                },
-                widthMinPixels: 2,
-                widthMaxPixels: 10,
+                // Pixels, grown with zoom like every track line. The selected
+                // and hovered look comes from the overlay layers below.
+                getWidth: trackLine.otherPx,
+                widthUnits: 'pixels',
+                widthScale: lineGrow,
+                widthMinPixels: 1,
                 getSourcePosition: d => d.sourcePosition,
                 getTargetPosition: d => d.targetPosition,
                 getColor: (d: typeof gradientSegments[0]) => {
@@ -981,7 +984,6 @@ export function MapView({ selectedIds, hoveredId, onSelect, onHover, onBoundsCha
                 },
                 updateTriggers: {
                     getColor: [selectedIds, hoveredId, highlightIds, dimAlpha],
-                    getWidth: [selectedIds, hoveredId],
                 },
             }))
         } else if (showRides) {
@@ -993,8 +995,9 @@ export function MapView({ selectedIds, hoveredId, onSelect, onHover, onBoundsCha
                 id: 'rides-layer',
                 data: visible,
                 pickable: true,
-                widthMinPixels: 2,
-                widthMaxPixels: 8,
+                widthUnits: 'pixels',
+                widthScale: lineGrow,
+                widthMinPixels: 1,
                 capRounded: true,
                 jointRounded: true,
                 getPath: (d: typeof ridesData[0]) => d.path,
@@ -1023,54 +1026,63 @@ export function MapView({ selectedIds, hoveredId, onSelect, onHover, onBoundsCha
                         ? [c[0], c[1], c[2], Math.min(c[3], dimAlpha)] as RGBA
                         : c
                 },
-                getWidth: (d: typeof ridesData[0]) => {
-                    if (selectedIds.includes(d.id)) return 4
-                    if (hoveredId === d.id) return 3
-                    // Planned routes slightly wider than ordinary tracks
-                    return d.collection && d.colorHex ? 2.5 : 2
-                },
+                // Planned routes slightly wider than ordinary tracks. The
+                // selected and hovered look comes from the overlay layers.
+                getWidth: (d: typeof ridesData[0]) =>
+                    d.collection && d.colorHex ? trackLine.otherPx * 1.25 : trackLine.otherPx,
                 updateTriggers: {
                     getColor: [selectedIds, hoveredId, colorMode, greyIds, highlightIds, dimAlpha],
-                    getWidth: [selectedIds, hoveredId],
+                    getWidth: [trackLine.otherPx],
                 },
             }))
         }
 
-        // Selected tracks: redrawn on top of the ordinary ride layers as a
-        // casing (white on a dark ground, ink on a light one — see
-        // selectedCasing) + full-opacity core at ~3x the base width, so the
-        // active selection is unmistakable. Separate layers rather than wider
-        // getWidth in the base layers because those share widthMaxPixels
-        // clamps with unselected tracks — at high zoom everything saturates
-        // at the cap and a per-feature width difference stops reading.
-        // Not pickable: clicks fall through to the base layers beneath.
-        if (showRides && selectedIds.length > 0) {
+        // Selected tracks — and the track under the pointer, which takes the
+        // same look — are redrawn on top of the ordinary ride layers as a
+        // boundary (a shade of the line's own colour, see edgeShade) and a
+        // full-strength line. Widths come from the track-line settings and
+        // grow with zoom by the same factor as every other track, so the
+        // proportions hold at every zoom. The line layer is pickable: it is
+        // on top, so a click on a selected track hits THAT track (and
+        // deselects it), not another track that runs under it.
+        const isOverlaid = (id: string) => selectedIds.includes(id) || hoveredId === id
+        if (showRides && (selectedIds.length > 0 || hoveredId)) {
+            const lineW = trackLine.linePx
+            const edgeW = trackLine.linePx + 2 * trackLine.edgePx
+            const shade = trackLine.edgeDarkness
             if (gradientSegments.length > 0) {
-                const segs = gradientSegments.filter(d => selectedIds.includes(d.rideId))
+                const segs = gradientSegments.filter(d => isOverlaid(d.rideId))
                 if (segs.length > 0) {
                     layers.push(new LineLayer({
                         id: 'selected-casing-layer',
                         data: segs,
                         getSourcePosition: (d: typeof gradientSegments[0]) => d.sourcePosition,
                         getTargetPosition: (d: typeof gradientSegments[0]) => d.targetPosition,
-                        getColor: selectedCasing,
-                        // 13/9px matches the site's PlanView selected treatment
-                        getWidth: 13,
+                        getColor: (d: typeof gradientSegments[0]) => edgeShade(d.color, shade, lightGround),
+                        getWidth: edgeW,
                         widthUnits: 'pixels',
+                        widthScale: lineGrow,
+                        updateTriggers: { getColor: [shade, lightGround], getWidth: [edgeW] },
                     }))
                     layers.push(new LineLayer({
                         id: 'selected-core-layer',
                         data: segs,
+                        pickable: true,
                         getSourcePosition: (d: typeof gradientSegments[0]) => d.sourcePosition,
                         getTargetPosition: (d: typeof gradientSegments[0]) => d.targetPosition,
                         getColor: (d: typeof gradientSegments[0]) =>
                             [d.color[0], d.color[1], d.color[2], 255] as RGBA,
-                        getWidth: 9,
+                        getWidth: lineW,
                         widthUnits: 'pixels',
+                        widthScale: lineGrow,
+                        updateTriggers: { getWidth: [lineW] },
                     }))
                 }
             } else {
-                const sel = ridesData.filter(d => selectedIds.includes(d.id))
+                // A hidden track (mode off, date, focus) is not drawn, so a
+                // hover from its list row must not draw it here either.
+                const sel = ridesData.filter(d =>
+                    selectedIds.includes(d.id) || (hoveredId === d.id && !hiddenIds.has(d.id)))
                 if (sel.length > 0) {
                     const coreColor = (d: typeof ridesData[0]): RGBA => {
                         if (d.collection && d.colorHex) {
@@ -1086,20 +1098,24 @@ export function MapView({ selectedIds, hoveredId, onSelect, onHover, onBoundsCha
                         capRounded: true,
                         jointRounded: true,
                         getPath: (d: typeof ridesData[0]) => d.path,
-                        getColor: selectedCasing,
-                        // 13/9px matches the site's PlanView selected treatment
-                        getWidth: 13,
+                        getColor: (d: typeof ridesData[0]) => edgeShade(coreColor(d), shade, lightGround),
+                        getWidth: edgeW,
                         widthUnits: 'pixels',
+                        widthScale: lineGrow,
+                        updateTriggers: { getColor: [shade, lightGround], getWidth: [edgeW] },
                     }))
                     layers.push(new PathLayer({
                         id: 'selected-core-layer',
                         data: sel,
+                        pickable: true,
                         capRounded: true,
                         jointRounded: true,
                         getPath: (d: typeof ridesData[0]) => d.path,
                         getColor: coreColor,
-                        getWidth: 9,
+                        getWidth: lineW,
                         widthUnits: 'pixels',
+                        widthScale: lineGrow,
+                        updateTriggers: { getWidth: [lineW] },
                     }))
                 }
             }
@@ -1289,7 +1305,7 @@ export function MapView({ selectedIds, hoveredId, onSelect, onHover, onBoundsCha
 
         return layers
     }, [ridesData, selectedIds, hoveredId, gradientSegments, hiddenIds, greyIds, colorMode,
-        showPhotos, photoGroups, showRides, rideChevrons, highlightIds, dimAlpha, selectedCasing, graphCursor,
+        showPhotos, photoGroups, showRides, rideChevrons, highlightIds, dimAlpha, trackLine, lineGrow, lightGround, graphCursor,
         showAreas, areas, showClosures, closures, coveragePreview, markPreview, packPreview,
         drawLegs, drawAnchor, drawMode, measureLegs, measureAnchor, measureMode,
         showHeatmap, heatPaths, heatIntensity, heatWidth, heatZoomScaling, heatZoomQ,

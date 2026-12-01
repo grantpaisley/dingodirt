@@ -1,7 +1,7 @@
 import { useRef, useState, useCallback } from 'react'
 import {
     useSettings, scaleDomain, stopsToPercents, gradientCss, cssColor, activeColors,
-    PALETTES, type ColourScale,
+    PALETTES, HR_ZONES, type ColourScale,
 } from '../../store'
 import { useSchemeIndex } from '../../scheme/scheme'
 import { pickRideScheme } from '../../scheme/useRideScheme'
@@ -38,6 +38,154 @@ function HeatColorRow({ label, title, value, onChange }: {
     )
 }
 
+/** One "Track lines" row: label, live value, slider */
+function LineSlider({ label, title, value, text, min, max, step, onChange }: {
+    label: string
+    title: string
+    value: number
+    text: string
+    min: number
+    max: number
+    step: number
+    onChange: (v: number) => void
+}) {
+    return (
+        <label title={title} style={{ display: 'block', padding: '3px 0', cursor: 'pointer' }}>
+            <span style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
+                <span style={{ color: 'var(--text-primary)' }}>{label}</span>
+                <span style={{ color: 'var(--text-secondary)', fontFamily: 'monospace' }}>{text}</span>
+            </span>
+            <input
+                type="range"
+                min={min} max={max} step={step}
+                value={value}
+                onChange={(e) => onChange(Number(e.target.value))}
+                style={{ width: '100%', margin: '2px 0 0' }}
+            />
+        </label>
+    )
+}
+
+/** Track line widths, zoom growth, the selection's boundary and how far the
+ *  other tracks fade while a track is selected. */
+function TrackLineEditor() {
+    const trackLine = useSettings(s => s.trackLine)
+    const setTrackLine = useSettings(s => s.setTrackLine)
+    const resetTrackLine = useSettings(s => s.resetTrackLine)
+    const dimmedOpacity = useSettings(s => s.dimmedOpacity)
+    const setDimmedOpacity = useSettings(s => s.setDimmedOpacity)
+    const px = (v: number) => `${+v.toFixed(2)} px`
+    return (
+        <div style={{ marginBottom: 16 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
+                <span style={{ color: 'var(--text-primary)', fontSize: 12, fontWeight: 'bold' }}>Track lines</span>
+                <button
+                    onClick={resetTrackLine}
+                    style={{ background: 'transparent', color: 'var(--text-secondary)', border: 'none', cursor: 'pointer', fontSize: 10 }}
+                >
+                    Reset
+                </button>
+            </div>
+            <LineSlider
+                label="Selected line"
+                title="Width of a selected track, and of the track under the pointer"
+                value={trackLine.linePx} text={px(trackLine.linePx)}
+                min={1} max={12} step={0.25}
+                onChange={linePx => setTrackLine({ linePx })}
+            />
+            <LineSlider
+                label="Boundary, each side"
+                title="Width of the edge on each side of a selected track"
+                value={trackLine.edgePx} text={px(trackLine.edgePx)}
+                min={0} max={4} step={0.25}
+                onChange={edgePx => setTrackLine({ edgePx })}
+            />
+            <LineSlider
+                label="Boundary darkness"
+                title="The boundary is the line's own colour, this much darker"
+                value={trackLine.edgeDarkness} text={`${Math.round(trackLine.edgeDarkness * 100)}%`}
+                min={0} max={0.9} step={0.05}
+                onChange={edgeDarkness => setTrackLine({ edgeDarkness })}
+            />
+            <LineSlider
+                label="Other tracks"
+                title="Width of every track that is not selected"
+                value={trackLine.otherPx} text={px(trackLine.otherPx)}
+                min={0.5} max={6} step={0.25}
+                onChange={otherPx => setTrackLine({ otherPx })}
+            />
+            <LineSlider
+                label="Growth z10 to z16, all tracks"
+                title="All track widths grow together as you zoom in: ×1 at z10 and below, this factor from z16"
+                value={trackLine.zoomGrowth}
+                text={trackLine.zoomGrowth === 1 ? 'none' : `×${+trackLine.zoomGrowth.toFixed(2)}`}
+                min={1} max={4} step={0.25}
+                onChange={zoomGrowth => setTrackLine({ zoomGrowth })}
+            />
+            <LineSlider
+                label="Other tracks when one is selected"
+                title="Strength of the other tracks while a selection, a search or the basket highlights some. The track under the pointer is always at full strength."
+                value={dimmedOpacity} text={`${Math.round(dimmedOpacity * 100)}%`}
+                min={0.05} max={1} step={0.05}
+                onChange={setDimmedOpacity}
+            />
+        </div>
+    )
+}
+
+/** Maximum heart rate → the five zones that colour the HR line in the
+ *  bottom pane (10% bands from 50%, the Garmin default model). */
+function HrZoneEditor() {
+    const maxHr = useSettings(s => s.maxHr)
+    const setMaxHr = useSettings(s => s.setMaxHr)
+    return (
+        <div style={{ marginBottom: 16 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                <span style={{ color: 'var(--text-primary)', fontSize: 12, fontWeight: 'bold' }}>Heart rate zones</span>
+                <label style={{ fontSize: 11, color: 'var(--text-secondary)' }} title="Your maximum heart rate. Each zone is a 10% band of it, from 50%.">
+                    Max HR{' '}
+                    <input
+                        type="number"
+                        min={100} max={230} step={1}
+                        value={maxHr}
+                        onChange={(e) => {
+                            const v = Math.round(Number(e.target.value))
+                            if (v >= 100 && v <= 230) setMaxHr(v)
+                        }}
+                        style={{
+                            width: 52, padding: '2px 4px', fontSize: 11,
+                            background: 'var(--bg-dark)', color: 'var(--text-primary)',
+                            border: '1px solid var(--border-color)', borderRadius: 3,
+                        }}
+                    />
+                </label>
+            </div>
+            <div style={{ display: 'flex', gap: 3 }}>
+                {HR_ZONES.map((z, i) => {
+                    const from = Math.round(maxHr * z.from)
+                    const to = i < HR_ZONES.length - 1 ? Math.round(maxHr * HR_ZONES[i + 1].from) - 1 : maxHr
+                    return (
+                        <div
+                            key={z.zone}
+                            title={`Zone ${z.zone} — ${z.label}: ${from}–${to} bpm`}
+                            style={{
+                                flex: 1, textAlign: 'center', fontSize: 9, lineHeight: 1.3,
+                                padding: '3px 0', borderRadius: 3,
+                                background: z.color, color: '#1a1810',
+                            }}
+                        >
+                            <b>Z{z.zone}</b><br />{from}+
+                        </div>
+                    )
+                })}
+            </div>
+            <div style={{ color: 'var(--text-secondary)', fontSize: 10, marginTop: 4 }}>
+                The HR line in the bottom pane takes the colour of its zone.
+            </div>
+        </div>
+    )
+}
+
 /**
  * Settings pane content — HR / speed / grade colour scales. Per scale:
  * pick a palette, toggle which of its colours are used (min 2 — two colours
@@ -58,6 +206,9 @@ export function SettingsPaneContent() {
 
     return (
         <div style={{ width: 280 }}>
+            <TrackLineEditor />
+            <HrZoneEditor />
+
             <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 10 }}>
                 <span style={{ color: 'var(--text-primary)', fontSize: 12, fontWeight: 'bold' }}>Colour scales</span>
                 <button
