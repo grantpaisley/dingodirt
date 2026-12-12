@@ -201,8 +201,11 @@
   body.navving #orientLabel{display:block}
   #banner{position:fixed; top:110px; left:50%; transform:translateX(-50%); z-index:11;
     background:var(--bad); color:var(--onBad,#fff); font-weight:800; font-size:20px; padding:10px 22px;
-    border-radius:12px; display:none; box-shadow:0 4px 20px rgba(0,0,0,.5)}
+    border-radius:12px; display:none; box-shadow:0 4px 20px rgba(0,0,0,.5); white-space:nowrap}
   #banner.on{display:block}
+  /* placeBanner(): the pill takes the side the big readout is not on */
+  #banner.sideR{left:auto; right:16px; transform:none}
+  #banner.sideL{left:16px; right:auto; transform:none}
   #toast{position:fixed; bottom:calc(var(--chromeB,0px) + 12px); left:50%; transform:translateX(-50%); z-index:30;
     background:var(--panel2); border:1px solid color-mix(in srgb, var(--fg) 15%, transparent); color:var(--fg); font-size:15px; padding:10px 18px;
     border-radius:12px; display:none; width:max-content; max-width:88vw; text-align:center} /* max-content: a centred fixed box otherwise shrink-wraps to half the screen and wraps a long message into a column */
@@ -633,7 +636,7 @@
   .friendPop .maplibregl-popup-tip{border-top-color:#1a2530; border-bottom-color:#1a2530}
   /* ---------- startup / readiness screen ----------
      ONE surface, two CSS states. `.loading` = boot is still working (opaque card,
-     determinate bar, the step it is on, ride-name entry). Dropping `.loading` leaves
+     determinate bar, the step it is on). Dropping `.loading` leaves
      the old #emptyState behaviour: transparent, map draggable behind, pack
      re-download buttons. `.bye` is the 240 ms cross-fade between the two.
      z 39 while loading — deliberately UNDER #dlgShade(40)/#dlg(41) so a dialog raised
@@ -1023,10 +1026,6 @@
       <input id="introEmail" type="email" maxlength="60" placeholder="you@example.com"
         autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="next">
     </div>
-    <label class="suLbl" id="suNameLbl" for="suName">Ride name
-      <span>optional — everyone who types the same name sees each other on the map</span></label>
-    <input id="suName" type="text" maxlength="24" placeholder="e.g. watagans-42"
-      autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="done">
     <div class="btnRow" id="suIntroBtns">
       <button class="btn primary" id="introSave">Start demo ride</button>
       <button class="btn" id="introSkip">Skip</button>
@@ -1097,9 +1096,8 @@
   <div class="tabSec" id="tabAccount">
     <div data-reg="account"></div>
     <h3>Group ride (needs signal)</h3>
-    <div data-reg="ride"></div>
-    <div id="friendStatus">off — enter a shared ride name to see friends</div>
-    <div class="hint">Everyone with the same ride name sees each other's position (updates ~20 s via ntfy.sh when online; silently off without signal). It defaults to the bundle name when you load a .dingonav — use one others can't guess.</div>
+    <div id="friendStatus">off — load a ride pack to see friends</div>
+    <div class="hint">Everyone riding the same pack sees each other's position (updates ~20 s via ntfy.sh when online; silently off without signal). The ride name comes from the pack — there is nothing to set.</div>
   </div>
 
   <div class="tabSec on" id="tabTracks">
@@ -1423,7 +1421,7 @@ function angDiff(a, b) { let d = b - a; while (d > 180) d -= 360; while (d < -18
 /* ---------------- state ---------------- */
 /* factory settings — one source of truth so the schema switcher can reset to
    a clean slate before laying a preset over the top */
-const SET_D = { sound: true, confirm: true, autoZoom: true, wake: true, name: '', email: '', code: '', orient: 'north',
+const SET_D = { sound: true, confirm: true, autoZoom: true, wake: true, name: '', email: '', orient: 'north',
   profile: false, vehicle: 'enduro', trackColour: 'none', trail: true,
   compassAuto: 'turns', countUnit: 'm', showAdv: false, mapStyle: 'daylight', hillshade: true, detail: 'outback',
   varg: false, vargOwn: false, vargVin: '', vargPin: '', vargExtra: false, rideProfile: 'adventure', bigLeft: '',
@@ -1493,6 +1491,7 @@ if (!S.set._v4) {
 // Dead keys are pruned UNCONDITIONALLY — an old cached app version can re-seed them
 // from its defaults after the flag is already stamped (SW cache-first overlap).
 delete S.set.surf; delete S.set.ctlEdges; delete S.set.gloveSide;
+delete S.set.code; delete S.set.codeAuto; // the typed ride name retired — the channel is the pack's (rideChannel)
 for (const k of ['dirtDash', 'dirtGap', 'singleDash', 'singleGap', 'gapStyle']) delete S.set.adv[k];
 if (!S.set._v5) {
   S.set._v5 = 1;
@@ -4182,6 +4181,7 @@ function navFix(x, y, t, spd, hdg) {
   if (ns.off) {
     const bn = document.getElementById('banner');
     bn.textContent = 'Off track · ' + Math.round(near.d) + ' m'; bn.classList.add('on');
+    placeBanner();
     if (t - ns.lastOffBeep > 30e3) { BEEP.off(); ns.lastOffBeep = t; }
     prog.classList.add('offtrack'); progLine.classList.add('offtrack'); // progress dims off-route
     if (S.prog) S.prog.prevIdx = null; // the sequence index freezes — the gap closes as travelled on rejoin
@@ -4429,6 +4429,26 @@ function cdMain(ns) { // distance or seconds, per the countdown-units setting; s
     return cdMain.last || '· <small>s</small>';
   }
   return Math.round(d / 5) * 5 + ' <small>m</small>';
+}
+/* The off-track pill must never sit on the big readout (speed or battery). When the
+   readout shares its band of the screen the pill takes the OTHER side — right in
+   portrait, left in landscape, wherever a saved layout put the readout — and drops
+   below the readout when even that would touch (narrow phone, three digits, a large
+   size step). With nothing in its band it stays centred. Side by band, not by
+   overlap, so the pill does not hop about as the digits change. */
+function placeBanner() {
+  const bn = document.getElementById('banner'), sp = document.getElementById('hudSpeed');
+  bn.classList.remove('sideL', 'sideR'); bn.style.top = '';
+  const s = sp ? sp.getBoundingClientRect() : null;
+  if (!s || !s.width) return;                       // readout hidden — nothing to avoid
+  let b = bn.getBoundingClientRect();
+  if (!b.width || b.top >= s.bottom || b.bottom <= s.top) return; // different band
+  bn.classList.add(s.left + s.width / 2 < innerWidth / 2 ? 'sideR' : 'sideL');
+  b = bn.getBoundingClientRect();
+  if (b.left < s.right + 8 && b.right > s.left - 8) {   // still touching: go underneath
+    bn.classList.remove('sideL', 'sideR');
+    bn.style.top = Math.round(s.bottom + 8) + 'px';
+  }
 }
 function renderMain() {
   const el = document.getElementById('hudSpeed'); if (!el) return;
@@ -4721,7 +4741,7 @@ function removeTurnPointAt(x, y, fromRemote) {
 
 /* ---------------- turn-point pack sync ----------------
    Outbox: every local add/remove/spot is a contribution record — published live to the
-   ride topic (the ride name defaults to the pack slug, so everyone riding the same pack
+   ride topic (the ride name is the pack's own, so everyone riding the same pack
    shares a channel), and exportable as JSON for Dingo to merge into the pack. Inbox:
    turn messages from the topic, or a `turnEdits` array in a loaded bundle, apply by
    geometry to every analysed track; edits landing before analysis wait in a pending
@@ -5444,18 +5464,36 @@ document.getElementById('emptyTrain').onclick = () => startTraining(); // the br
 
 /* ---------------- friends via ntfy.sh ---------------- */
 let friendWS = null, friendPub = null, friendBackoff = 2000;
-function friendTopic() {
-  const code = (S.set.code || '').trim(); if (!code) return '';
-  return 'dingonav-' + code.toLowerCase().replace(/[^a-z0-9_-]/g, '');
+/* The ride channel belongs to the PACK, not the rider: everyone riding the same pack
+   is on the same channel and sees each other. Nothing to type, so nothing to get
+   wrong. The pack's baked rideName is canonical — it is the name Dingo harvests turn
+   points from; a pack without one (or loaded before packs remembered theirs) uses its
+   slug, which is just as shared. No ride pack, no channel.
+   Sanitised exactly as the daemon's mark_topic() does, so both ends meet. */
+function rideChannel() {
+  const p = S.packs.get(ACTIVE_PACK || '');
+  return p ? String(p.rideName || p.slug || '').toLowerCase().replace(/[^a-z0-9_-]/g, '') : '';
 }
-// The socket stays up whenever a ride name is set — turn-point edits flow while
+function friendTopic() {
+  const code = rideChannel();
+  return code ? 'dingonav-' + code : '';
+}
+/* The ride pack changed (loaded, refreshed, removed): move to its channel. A no-op
+   when the channel is the same, so a pack refresh does not churn the socket. */
+function syncRideChannel() {
+  if (friendTopic() === (startFriends._topic || '')) return;
+  S.friends.clear(); if (mapReady) refreshFriends(); // the old channel's dots must not linger
+  startFriends();                                     // safe re-entry: connectFriendWS disarms the old socket
+}
+// The socket stays up whenever a ride pack is in use — turn-point edits flow while
 // planning at home too. POSITIONS only publish while actually navigating.
 function startFriends() {
   const topic = friendTopic();
+  startFriends._topic = topic;
   if (!topic) {
     if (friendWS) { friendWS.onclose = null; friendWS.close(); friendWS = null; }
     if (friendPub) { clearInterval(friendPub); friendPub = null; }
-    setFriendStatus('off — enter a shared ride name to see friends');
+    setFriendStatus('off — load a ride pack to see friends');
     return;
   }
   connectFriendWS(topic);
@@ -5491,7 +5529,7 @@ function connectFriendWS(topic) {
       } catch (e) {}
     };
     friendWS.onopen = () => { friendBackoff = 2000; publishTurnEdits(); }; // flush the outbox on every (re)connect
-    friendWS.onclose = () => { if (S.set.code) setTimeout(() => connectFriendWS(topic), friendBackoff = Math.min(60000, friendBackoff * 2)); };
+    friendWS.onclose = () => { if (friendTopic() === topic) setTimeout(() => connectFriendWS(topic), friendBackoff = Math.min(60000, friendBackoff * 2)); };
   } catch (e) {}
 }
 function setFriendStatus(s) { document.getElementById('friendStatus').textContent = s; }
@@ -5591,15 +5629,17 @@ async function addFile(name, text, ctx) {
           // them without loading the pack) and its text sizes for the pack list
           trackIds: S.tracks.filter(t => t.pack === slug).map(t => t.recId || t.id),
           tracksBytes, heatBytes: heatText.length,
+          // the group-ride channel, baked at publish (rideChannel)
+          rideName: obj.rideName || (prev && prev.rideName) || '',
           loadedAt: Date.now(), lastUsed: Date.now() };
         await idb.put(pack); S.packs.set(slug, pack);
         writeActivePack(slug);
+        syncRideChannel();
         packSizeCache = null;
       }
       return { bundle: true, tracks: nT, heatmap: !!obj.heatmap, errs,
                bundleName, description: obj.description || '',
-               pack: slug || null, revision: obj.revision || 0,
-               rideName: obj.rideName || '' };
+               pack: slug || null, revision: obj.revision || 0 };
     }
     if (obj.type === 'FeatureCollection' || obj.features) {
       const pack = (ctx && ctx.pack) || '';
@@ -5701,6 +5741,7 @@ async function removePack(slug) {
     writeActivePack('');
     const next = [...S.packs.values()].filter(packHasData).sort((a, b) => packUsedAt(b) - packUsedAt(a))[0];
     if (next) { setActivePack(next.slug); return; }
+    syncRideChannel(); // no ride pack left — leave its channel
   }
   refreshTrackList(); refreshEmpty(); updateBottomBar(); refreshMapData();
 }
@@ -5767,14 +5808,14 @@ async function refreshPack(slug) {
 async function loadBundleZip(file, ctx) {
   const entries = fflate.unzipSync(new Uint8Array(await file.arrayBuffer()));
   let nT = 0, nH = 0, errs = 0, basemap = false, stravaTiles = 0;
-  let bundleName = '', description = '', pack = null, revision = 0, rideName = '';
+  let bundleName = '', description = '', pack = null, revision = 0;
 
   if (entries['bundle.json']) {
     const r = await addFile('bundle.json', fflate.strFromU8(entries['bundle.json']), ctx);
     if (r && r.bundle) {
       nT += r.tracks; if (r.heatmap) nH++; errs += r.errs;
       bundleName = r.bundleName || ''; description = r.description || '';
-      pack = r.pack; revision = r.revision || 0; rideName = r.rideName || '';
+      pack = r.pack; revision = r.revision || 0;
     }
   }
   if (entries['basemap.pmtiles']) {
@@ -5832,20 +5873,6 @@ async function loadBundleZip(file, ctx) {
   if (satTiles) {
     await idb.put({ id: 'sat-meta', kind: 'satmeta', count: satTiles, zmin: szmin, zmax: szmax,
       base: sbase || szmax, pack: pack || '', bytes: satBytes });
-  }
-  // Default ride name: the pack's baked rideName wins (canonical — everyone on the
-  // pack converges on one channel no matter how the file was renamed in transit),
-  // the filename is the fallback. A code the rider typed themselves is never
-  // touched; one we auto-set (codeAuto) upgrades to the canonical name.
-  if ((nT || nH) && (!S.set.code || (S.set.codeAuto && rideName))) {
-    const fromFile = file.name.replace(/\.(dingonav|zip)$/i, '');
-    const next = (rideName || fromFile).toLowerCase().replace(/[^a-z0-9_-]/g, '-').slice(0, 24);
-    if (next && next !== S.set.code) {
-      S.set.code = next; S.set.codeAuto = 1;
-      saveSet();
-      const ce = document.getElementById('rideCode'); if (ce) ce.value = S.set.code;
-      startFriends();
-    }
   }
   // v2 packs ship no tiles — fetch the ride corridor from the shared archive
   if (pack && !basemap) prefetchCorridor(pack).catch(e => console.warn('corridor prefetch', e));
@@ -6443,10 +6470,6 @@ function bootDone() {
   // ready is not reason enough to go — closeIntro() releases it. A warm launch
   // reaches here in ~200 ms, so without the hold a first-timer would never see it.
   if (introPending()) { suEl('suStepTxt').textContent = 'Ready when you are'; return; }
-  // mid-typing: do not yank the keyboard out from under a gloved hand — hand over on blur
-  const inp = suEl('suName');
-  // arrow-wrapped: a bare handler would pass the blur event in as `force`
-  if (document.activeElement === inp) { inp.onblur = () => suHandOff(); return; }
   suHandOff();
 }
 /* the one-way transition: loading -> (ready-empty | dismissed). Refuses while boot is
@@ -6464,27 +6487,10 @@ function suHandOff(force) {
   su.classList.remove('loading');    // refreshEmpty() owns the element from here on
   su.classList.add('bye');           // ...card + shade stay up for the cross-fade
   setTimeout(() => su.classList.remove('bye', 'indet', 'slow'), 240); // = the .22s transition
-  try { suCommitName(); } catch (e) { console.warn('[dingonav] ride name commit failed', e); }
   try { refreshEmpty(); } catch (e) { console.warn('[dingonav] refreshEmpty failed', e); su.classList.remove('on'); }
 }
-/* ---- ride name: ONE writer, shared with Settings -> Account ---- */
-function setRideCode(v) {
-  v = String(v || '').trim();
-  if (v === (S.set.code || '')) return;   // unchanged -> no socket churn
-  S.set.code = v; S.set.codeAuto = 0;     // typed by hand: bundle loads stop overriding it
-  saveSet();
-  const ce = document.getElementById('rideCode'); if (ce) ce.value = v;   // Settings row
-  const se = suEl('suName'); if (se) se.value = v;                        // this card
-  S.friends.clear(); if (mapReady) refreshFriends(); // old topic's dots must not linger
-  startFriends();                          // safe re-entry: connectFriendWS disarms the old socket
-}
-function suCommitName() { const i = suEl('suName'); if (i) setRideCode(i.value); }
 {
   armIntro();   // before first paint: a first-timer's card comes up already asking
-  const inp = suEl('suName');
-  inp.value = S.set.code || '';
-  inp.onchange = suCommitName;                        // blur/Enter, matching regRow()'s text rows
-  inp.onkeydown = e => { if (e.key === 'Enter') inp.blur(); };
   // "Continue without it" = stop waiting, let me ride. If the intro is still open it
   // counts as skipping that too — one button, one intent, and no second nag next launch.
   suEl('suSkip').onclick = () => {
@@ -7791,10 +7797,6 @@ const SETTINGS = [
     apply: () => { renderMain(); vargUI(); } }, // the pill takes whichever one is left over
   { sec: 'account', k: 'name', t: 'text', l: 'Your name', id: 'myName', max: 12, ph: 'Grant' },
   { sec: 'account', k: 'email', t: 'text', l: 'Email', id: 'myEmail', max: 60, ph: 'you@example.com' },
-  // put:, not apply: — regSet assigns S.set[k] BEFORE calling apply, which would make
-  // setRideCode's no-op guard swallow every edit. One writer, shared with the startup card.
-  { sec: 'ride', k: 'code', t: 'text', l: 'Ride name', id: 'rideCode', max: 24, ph: 'e.g. watagans-42',
-    put: v => setRideCode(v) }, // typed by hand — bundles stop overriding it
   // General
   { sec: 'map', k: 'hillshade', t: 'toggle', l: 'Terrain shading', id: 'setHill', apply: applyHill },
   // when tracks/minor roads appear — Outback pulls them 2 zooms earlier (the tile-data floor)
@@ -8231,7 +8233,7 @@ async function fetchSchemaFile(kind, id) {
 /* identity + pairing keys that survive the factory reset — they're who you are
    and what you're connected to, not look-and-feel (offerConfig's fromPack list,
    grown to device pairing + migration stamps) */
-const SCHEMA_KEEP = ['name', 'email', 'code', 'codeAuto', 'keys', 'varg', 'vargOwn', 'vargVin', 'vargPin', 'vargExtra',
+const SCHEMA_KEEP = ['name', 'email', 'keys', 'varg', 'vargOwn', 'vargVin', 'vargPin', 'vargExtra',
   'aerialUrl', 'seenIntro', 'seenZoomTip', '_v2', '_v3', '_v4', '_v5', '_packCfg',
   'packDetails', 'prevMapStyle']; // pack-list view + the way back from Aerial are not look-and-feel
 async function applySchema(schemeId, behaviorId) {
@@ -9105,7 +9107,7 @@ async function boot() {
   try { await initMap(); } catch (e) { console.error('[dingonav] map init failed', e); baseSettle(); }
   updateDtileStatus();
   fitSelected();   // llBounds are lat/lon — independent of the basemap
-  startFriends();  // ride-name socket up from boot: turn-point edits sync while planning too
+  startFriends();  // ride-pack channel up from boot: turn-point edits sync while planning too
   // maybeIntro() used to fire here, raising a second modal the moment the map
   // appeared. The intro now lives inside the startup card and is already on screen
   // by this point — bootDone() decides whether to hold for it.
