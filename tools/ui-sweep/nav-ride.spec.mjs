@@ -138,7 +138,7 @@ async function rideState(page, cue, d, opts = {}) {
     S.set.countUnit = opts.unit || 'm';
     S.pos = Object.assign(S.pos || {}, { speed: 8 });
     const bn = document.getElementById('banner');
-    if (opts.off) { bn.textContent = 'Off track · 80 m'; bn.classList.add('on'); }
+    if (opts.off) { bn.textContent = 'Off track · 80 m'; bn.classList.add('on'); placeBanner(); }
     else bn.classList.remove('on');
     setHud(cue, d, opts.dir || 1);
   }, [cue, d, opts]);

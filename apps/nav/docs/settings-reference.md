@@ -24,7 +24,7 @@ There are three tiers:
 | Terrain shading | General | toggle | on | Day styles only (Dark/Sat skip hillshade) |
 | Strava heatmap overlay | General | toggle | off | needs bundle tiles |
 | Your name / Email | Account | text | — | global |
-| Ride name | Tracks | text | — | global (live group sync topic) |
+| Ride name | — | not a setting | the pack's | set by the ride pack (its baked `rideName`, else its slug) — everyone on the same pack shares the live group sync topic |
 | Keep screen on while navigating | General | toggle | on | global |
 | Ride controls button on the right | General | toggle | left | global |
 | Control buttons on | General | sides · top/bottom | sides | global |
