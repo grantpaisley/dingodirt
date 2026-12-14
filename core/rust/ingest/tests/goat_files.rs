@@ -1,6 +1,6 @@
 //! Smoke test against the real G.O.A.T route archives.
 //!
-//! The archives live outside the repo (~/Desktop/Projects/Dingo-data/
+//! The archives live outside the repo (~/Dev/Dingo/data/raw/
 //! planned-routes/), so this test is `#[ignore]`d for CI; run locally with
 //! `cargo test -p dingo_ingest -- --ignored`.
 
@@ -9,7 +9,7 @@ use dingo_ingest::parse_gpx_file;
 #[test]
 #[ignore = "needs the external Dingo-data archive"]
 fn parses_all_goat_archives() {
-    let dir = dirs_home().join("Desktop/Projects/Dingo-data/planned-routes");
+    let dir = dirs_home().join("Dev/Dingo/data/raw/planned-routes");
     let entries: Vec<_> = std::fs::read_dir(&dir)
         .expect("planned-routes dir present")
         .filter_map(|e| e.ok())
