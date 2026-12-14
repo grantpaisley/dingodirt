@@ -41,8 +41,6 @@ pub fn routes() -> Router {
         .route("/dingonav", post(export_dingonav))
         .route("/estimate", post(estimate_export))
         .route("/heatmap-tiles", post(export_heatmap_tiles))
-        .route("/share", post(export_share))
-        .route("/shares", get(list_shares))
         .route("/destinations", get(list_destinations).post(create_destination))
         .route("/destinations/{id}", axum::routing::delete(delete_destination))
 }
@@ -1093,260 +1091,6 @@ async fn export_heatmap_tiles(
         .map_err(internal)?)
 }
 
-// ---- Share-by-link (secret GitHub gist) ----
-
-#[derive(Debug, Deserialize)]
-struct ShareRequest {
-    ride_ids: Vec<Uuid>,
-    name: String,
-    #[serde(default = "default_true")]
-    include_tracks: bool,
-    #[serde(default = "default_true")]
-    include_heatmap: bool,
-    #[serde(default)]
-    heatmap_filters: Option<HeatmapFilters>,
-    #[serde(default = "default_true")]
-    privacy: bool,
-}
-
-/// Publish a privacy-trimmed DingoNav bundle as a SECRET GitHub gist via the
-/// local logged-in `gh` CLI and return a one-tap DingoNav link
-/// (`<nav>/?bundle=<gist raw url>`). Gists are text-only, so the share is the
-/// plain bundle.json (tracks + surrounding heatmap — no basemap/Strava tiles;
-/// DingoNav fetches those layers itself when online). Secret gists are
-/// unlisted but readable by anyone holding the link; they can be deleted at
-/// gist.github.com any time.
-///
-/// Shares are LIVING LINKS: one gist per share name (slug). Re-sharing a name
-/// PATCHes the existing gist in place and bumps the revision — the raw URL a
-/// mate already has redirects to the latest revision, so their pack refreshes
-/// without a new link.
-async fn export_share(
-    Extension(pool): Extension<PgPool>,
-    Json(body): Json<ShareRequest>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    if body.ride_ids.is_empty() {
-        return Err(bad_request("ride_ids must not be empty"));
-    }
-    let bundle_name = sanitize(body.name.trim());
-    if bundle_name == "Unknown" && body.name.trim().is_empty() {
-        return Err(bad_request("bundle name must not be empty"));
-    }
-    let slug = slugify(&bundle_name);
-
-    // Existing share with this slug? Then this is an update, not a create.
-    let existing = sqlx::query(
-        "SELECT id, gist_id, gist_user, revision FROM shares WHERE slug = $1",
-    )
-    .bind(&slug)
-    .fetch_optional(&pool)
-    .await
-    .map_err(internal)?;
-    let revision = existing
-        .as_ref()
-        .map_or(1, |r| r.get::<i32, _>("revision") + 1);
-
-    let (tracks, skipped) = if body.include_tracks {
-        let (t, s) = dingonav_tracks(&pool, &body.ride_ids, body.privacy).await?;
-        if t.is_empty() && !body.include_heatmap {
-            return Err(bad_request("none of the selected rides have usable geometry"));
-        }
-        (t, s)
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    let features = if body.include_heatmap {
-        // Corridor-clipped like the pack path; a degenerate corridor falls
-        // back to the legacy rect envelope.
-        let corridor = selection_corridor(&pool, &body.ride_ids, body.privacy).await?;
-        dingonav_heat_features(
-            &pool,
-            &body.ride_ids,
-            body.heatmap_filters.as_ref(),
-            corridor.as_ref().map(|c| &c.geojson),
-            body.privacy,
-        )
-        .await?
-    } else {
-        Vec::new()
-    };
-
-    let bundle_json = serde_json::json!({
-        "version": 2,
-        "bundleId": slug,
-        "bundleName": bundle_name,
-        "revision": revision,
-        "heatmapName": format!("heatmap-{bundle_name}.geojson"),
-        "heatmap": if body.include_heatmap {
-            serde_json::json!({ "type": "FeatureCollection", "features": features })
-        } else { serde_json::Value::Null },
-        "tracks": tracks,
-        "skipped": skipped,
-    });
-    let bytes = serde_json::to_vec(&bundle_json).map_err(internal)?;
-
-    // The gist filename derives from the SLUG (not the raw name) so an update
-    // always replaces the same file — a differently-punctuated name would
-    // otherwise ADD a second file to the gist instead of updating it.
-    let file_name = format!("{slug}.dingonav.json");
-    let scratch = std::env::temp_dir().join(format!("dingo-share-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&scratch).map_err(internal)?;
-
-    let (gist_id, gist_user, updated) = if let Some(row) = &existing {
-        let gist_id: String = row.get("gist_id");
-        let gist_user: String = row.get("gist_user");
-        // PATCH the gist file content via `gh api --input` — non-interactive,
-        // exact filename targeting (gh gist edit wants an $EDITOR).
-        let patch = serde_json::json!({
-            "description": format!("DingoNav bundle — {bundle_name} (v{revision})"),
-            "files": { &file_name: { "content": String::from_utf8_lossy(&bytes) } },
-        });
-        let patch_path = scratch.join("patch.json");
-        let write = std::fs::write(&patch_path, serde_json::to_vec(&patch).map_err(internal)?);
-        let out = match write {
-            Ok(()) => {
-                tokio::process::Command::new("gh")
-                    .args(["api", "-X", "PATCH", "--input"])
-                    .arg(&patch_path)
-                    .arg(format!("gists/{gist_id}"))
-                    .output()
-                    .await
-            }
-            Err(e) => Err(e),
-        };
-        let _ = std::fs::remove_dir_all(&scratch);
-        let out = out.map_err(|e| {
-            (
-                StatusCode::NOT_IMPLEMENTED,
-                format!("GitHub CLI (gh) not runnable: {e} — install gh and run `gh auth login`"),
-            )
-        })?;
-        if !out.status.success() {
-            return Err(internal(format!(
-                "gh api gists/{gist_id} PATCH failed: {} — the gist may have been deleted; rename the share or remove its row",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
-        sqlx::query(
-            "UPDATE shares SET name = $2, ride_ids = $3, revision = $4, updated_at = now() WHERE slug = $1",
-        )
-        .bind(&slug)
-        .bind(&bundle_name)
-        .bind(&body.ride_ids)
-        .bind(revision)
-        .execute(&pool)
-        .await
-        .map_err(internal)?;
-        (gist_id, gist_user, true)
-    } else {
-        // First share of this name: create the gist (default visibility is
-        // secret) and remember it so the next share of this name updates it.
-        let file_path = scratch.join(&file_name);
-        let write = std::fs::write(&file_path, &bytes);
-        let out = match write {
-            Ok(()) => {
-                tokio::process::Command::new("gh")
-                    .args(["gist", "create", "--desc"])
-                    .arg(format!("DingoNav bundle — {bundle_name} (v1)"))
-                    .arg(&file_path)
-                    .output()
-                    .await
-            }
-            Err(e) => Err(e),
-        };
-        let _ = std::fs::remove_dir_all(&scratch);
-        let out = out.map_err(|e| {
-            (
-                StatusCode::NOT_IMPLEMENTED,
-                format!("GitHub CLI (gh) not runnable: {e} — install gh and run `gh auth login`"),
-            )
-        })?;
-        if !out.status.success() {
-            return Err(internal(format!(
-                "gh gist create failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
-        let gist_url = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        // https://gist.github.com/<user>/<id>
-        let mut parts = gist_url.rsplitn(3, '/');
-        let (Some(id), Some(user)) = (parts.next(), parts.next()) else {
-            return Err(internal(format!("unexpected gh output: {gist_url}")));
-        };
-        let (id, user) = (id.to_string(), user.to_string());
-        sqlx::query(
-            "INSERT INTO shares (name, slug, gist_id, gist_user, ride_ids) VALUES ($1, $2, $3, $4, $5)",
-        )
-        .bind(&bundle_name)
-        .bind(&slug)
-        .bind(&id)
-        .bind(&user)
-        .bind(&body.ride_ids)
-        .execute(&pool)
-        .await
-        .map_err(internal)?;
-        (id, user, false)
-    };
-
-    let gist_url = format!("https://gist.github.com/{gist_user}/{gist_id}");
-    // Raw single-file URL WITHOUT a revision sha — redirects to the latest
-    // revision, which is what makes the link a living one. Served with CORS
-    // so DingoNav can fetch it.
-    let raw_url = format!("https://gist.githubusercontent.com/{gist_user}/{gist_id}/raw");
-    let share_url = format!(
-        "{}?bundle={}",
-        nav_base_url(),
-        percent_encode_component(&raw_url)
-    );
-
-    Ok(Json(serde_json::json!({
-        "share_url": share_url,
-        "gist_url": gist_url,
-        "slug": slug,
-        "revision": revision,
-        "updated": updated,
-        "tracks": tracks.len(),
-        "heatmap_features": features.len(),
-        "skipped": skipped,
-        "bytes": bytes.len(),
-    })))
-}
-
-/// List remembered shares so the UI can show which names are living links.
-async fn list_shares(
-    Extension(pool): Extension<PgPool>,
-) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
-    let rows = sqlx::query(
-        "SELECT id, name, slug, gist_id, gist_user, revision, \
-         cardinality(ride_ids) AS ride_count, updated_at::text AS updated_at \
-         FROM shares ORDER BY updated_at DESC",
-    )
-    .fetch_all(&pool)
-    .await
-    .map_err(internal)?;
-    let nav_base = nav_base_url();
-    Ok(Json(
-        rows.into_iter()
-            .map(|r| {
-                let gist_user: String = r.get("gist_user");
-                let gist_id: String = r.get("gist_id");
-                let raw_url =
-                    format!("https://gist.githubusercontent.com/{gist_user}/{gist_id}/raw");
-                serde_json::json!({
-                    "id": r.get::<Uuid, _>("id"),
-                    "name": r.get::<String, _>("name"),
-                    "slug": r.get::<String, _>("slug"),
-                    "revision": r.get::<i32, _>("revision"),
-                    "ride_count": r.get::<i32, _>("ride_count"),
-                    "updated_at": r.get::<String, _>("updated_at"),
-                    "gist_url": format!("https://gist.github.com/{gist_user}/{gist_id}"),
-                    "share_url": format!("{nav_base}?bundle={}", percent_encode_component(&raw_url)),
-                })
-            })
-            .collect(),
-    ))
-}
-
 fn nav_base_url() -> String {
     // nav.dingodirt.com became canonical on 2026-08-06; the old
     // grantpaisley.github.io/DingoNav/ URL 301s here, so links minted
@@ -1454,7 +1198,7 @@ async fn dingonav_tracks(
 /// (GeoJSON MultiPolygon) the rides are those intersecting the corridor and
 /// their geometries are CLIPPED to it; without one it's the legacy rect
 /// behaviour — whole geometries of rides touching the selection bbox + margin.
-/// Shared by the .dingonav download, pack publish, and share-link paths.
+/// Shared by the .dingonav download and pack publish paths.
 async fn dingonav_heat_features(
     pool: &PgPool,
     ride_ids: &[Uuid],
@@ -1750,10 +1494,20 @@ pub(crate) struct Corridor {
     pub(crate) bbox: [f64; 4],
 }
 
-/// Build the corridor polygon in PostGIS. The ride collection is simplified
-/// (~100 m) before the geography buffer so it stays cheap at 29k-ride scale,
-/// and the buffer polygon is simplified after so region files / SQL clips /
-/// the UI preview carry hundreds of vertices, not hundreds of thousands.
+/// Build the corridor polygon in PostGIS: one light line per ride, one buffer
+/// per line, then a union of the per-ride polygons. Buffering the whole
+/// selection as ONE collection made GEOS node every ride's offset curves in a
+/// single pass — about 200 scattered rides took over 1.2 GB and the kernel
+/// OOM-killed the backend, which restarts Postgres for every client. Per-ride
+/// buffers keep each GEOS call small: the full 4k-ride library builds in
+/// ~15 s at ~300 MB. A side effect: each ride is buffered in its own local
+/// projection, so a selection that spans states gets the true 1.5 km width
+/// (the single-collection buffer fell back to a world projection and came
+/// out ~10 % narrow at Sydney's latitude).
+/// The buffer polygon is simplified after the union so region files / SQL
+/// clips / the UI preview carry hundreds of vertices, not hundreds of
+/// thousands. Do NOT simplify the per-ride polygons before the union: that
+/// makes invalid rings and ST_Union throws a TopologyException.
 /// Privacy cuts the zone out of the BUFFERED polygon, not the source lines:
 /// differencing the lines first shatters home-crossing rides into thousands
 /// of fragments whose buffer OOM-kills PostGIS, and the 1.5 km buffer bled
@@ -1768,25 +1522,33 @@ async fn selection_corridor(
 ) -> Result<Option<Corridor>, ApiError> {
     let row = sqlx::query(
         r#"
-        WITH g AS MATERIALIZED (
-            SELECT ST_Collect(cleaned_geometry) AS geom
-            FROM rides
-            WHERE id = ANY($1) AND cleaned_geometry IS NOT NULL AND superseded_by IS NULL
+        WITH l AS MATERIALIZED (
+            -- One line per ride: Douglas-Peucker to ~100 m, snap to the
+            -- shared 100 m grid, then Douglas-Peucker again to drop the
+            -- stair-steps the snap leaves. Plain ST_Simplify, not
+            -- ST_SimplifyPreserveTopology: on an out-and-back track the
+            -- topology-preserving variant keeps most vertices, and the dense
+            -- line made the buffer ~7x slower. DISTINCT collapses rides that
+            -- land on the same grid line (a route ridden or imported twice).
+            -- A ride shorter than one grid cell snaps to nothing; it keeps
+            -- its start point so it still gets a 1.5 km disc.
+            SELECT DISTINCT
+                CASE WHEN s IS NULL OR ST_IsEmpty(s) THEN ST_StartPoint(geom) ELSE s END AS line
+            FROM (
+                SELECT cleaned_geometry AS geom,
+                       ST_Simplify(ST_SnapToGrid(
+                           ST_Simplify(cleaned_geometry, 0.001), 0.001), 0.001) AS s
+                FROM rides
+                WHERE id = ANY($1) AND cleaned_geometry IS NOT NULL AND superseded_by IS NULL
+            ) r
         ), c AS MATERIALIZED (
-            -- Snap + dedupe before buffering: local-lap selections stack the
-            -- same trail dozens of times, and GEOS unioning all those
-            -- overlapping buffer rings dominated the query (~6 s for a 6-ride
-            -- lap pack; ~1 s with the stack collapsed to the shared 100 m
-            -- grid). quad_segs 2 is plenty for a 1.5 km buffer that gets
-            -- simplified to ~100 m right after anyway.
+            -- quad_segs 2 is plenty for a 1.5 km buffer that gets simplified
+            -- to ~100 m right after anyway.
             SELECT ST_Multi(ST_MakeValid(ST_SimplifyPreserveTopology(
-                ST_Buffer(
-                    ST_RemoveRepeatedPoints(ST_SnapToGrid(
-                        ST_SimplifyPreserveTopology(geom, 0.001), 0.001), 0.001)::geography,
-                    $3, 2)::geometry,
+                ST_Union(ST_Buffer(line::geography, $3, 2)::geometry),
                 0.001))) AS poly
-            FROM g
-            WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom)
+            FROM l
+            WHERE line IS NOT NULL AND NOT ST_IsEmpty(line)
         ), p AS MATERIALIZED (
             SELECT CASE WHEN $2 THEN
                 ST_Multi(ST_CollectionExtract(ST_Difference(poly,

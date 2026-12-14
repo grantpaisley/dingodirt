@@ -1,6 +1,6 @@
 // DingoNav service worker — cache-first so the app works fully offline.
 // Bump CACHE when shipping a new version.
-const CACHE = 'dingonav-v73';
+const CACHE = 'dingonav-v77';
 // Files handed over by the share sheet park here between the share_target POST
 // below and the page draining them. A separate bucket on purpose: it must NOT
 // be swept with the stale app caches on activate, and it must never be matched
@@ -10,7 +10,7 @@ const SHARE_ACTION = 'share-target'; // must match manifest.json share_target.ac
 const SHELL = [
   './', './index.html', './manifest.json', './icon-192.png', './icon-512.png',
   './vendor/maplibre-gl.js', './vendor/maplibre-gl.css', './vendor/pmtiles.js', './vendor/fflate.js',
-  './corridor.js', './tracklock.js', './gmaps-link.js',
+  './corridor.js', './tracklock.js', './gmaps-link.js', './manoeuvre.js',
   // canonical appliers (core/appliers via the ./appliers symlink) — the map
   // cannot style itself offline without them
   './appliers/applier-nav.js', './appliers/scheme.js', './appliers/detail.js',

@@ -1,4 +1,4 @@
-import { useState, type CSSProperties, type ReactNode } from 'react'
+import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import {
     Compass, Flame, Bike, Waves, MapPin,
     Layers, Camera,
@@ -186,6 +186,13 @@ export function MapToolbar({ lassoActive, onToggleLasso, drawActive, onToggleDra
             display: 'flex',
             flexDirection: 'column',
             gap: 6,
+            // ten buttons + the zoom readout are ~600 px: on a short map (a laptop,
+            // a tall graph pane) the column ran under the legend and off the map's
+            // bottom edge (sweep 2026-11-18). Stop above the legend and wrap into a
+            // second column; panes open at the root's right edge, past both columns.
+            maxHeight: 'calc(100% - 64px)',
+            flexWrap: 'wrap',
+            alignContent: 'flex-start',
         }}>
             <ToolButton
                 icon={<Bike size={ICON_SIZE} />}
@@ -248,7 +255,8 @@ export function MapToolbar({ lassoActive, onToggleLasso, drawActive, onToggleDra
                                         border: '1px solid var(--border-color)',
                                         cursor: 'pointer',
                                         fontSize: 12,
-                                        background: gradeFilter[g] ? '#4f7cff' : 'transparent',
+                                        // white on #4f7cff was 3.7:1 (sweep 2026-11-18); same hue, darker = 5.0:1
+                                        background: gradeFilter[g] ? '#3b66e6' : 'transparent',
                                         color: gradeFilter[g] ? 'white' : 'var(--text-secondary)',
                                     }}
                                 >
@@ -856,8 +864,22 @@ function ToolButton({
 }
 
 function Pane({ title, children }: { title?: string, children: ReactNode }) {
+    // Never run off the map: cap the pane at the space left below its top
+    // edge, measured against the map (100vh ignores the graph pane under it).
+    const ref = useRef<HTMLDivElement>(null)
+    const [maxHeight, setMaxHeight] = useState<number>()
+    useLayoutEffect(() => {
+        const pane = ref.current
+        const map = pane?.closest('.maplibregl-map')
+        if (!pane || !map) return
+        const fit = () => setMaxHeight(map.getBoundingClientRect().bottom - pane.getBoundingClientRect().top - 8)
+        fit()
+        const ro = new ResizeObserver(fit)
+        ro.observe(map)
+        return () => ro.disconnect()
+    }, [])
     return (
-        <div style={{
+        <div ref={ref} style={{
             position: 'absolute',
             left: 'calc(100% + 8px)',
             top: 0,
@@ -868,8 +890,7 @@ function Pane({ title, children }: { title?: string, children: ReactNode }) {
             padding: 12,
             zIndex: 100,
             minWidth: 190,
-            // Never run off the map: scroll inside the pane instead
-            maxHeight: 'calc(100vh - 180px)',
+            maxHeight: maxHeight ?? 'calc(100vh - 180px)',
             overflowY: 'auto',
         }}>
             {title && (
