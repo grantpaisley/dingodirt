@@ -3,10 +3,11 @@ import { Bike, Boxes, Crosshair, FolderTree, Link2, List, ListChecks, Map, Packa
 import { useQueryClient } from '@tanstack/react-query'
 import { ImportDialog } from '../Import/ImportDialog'
 import {
-    useRidesByIds, useAllRideMeta, useItemsQuery, usePacks, createPack, publishPack,
+    useRidesByIds, useAllRideMeta, useItemsQuery, usePacks, createPack, publishPack, addRidesToPack,
     useCoverageEstimate, type Bounds, type ItemSummary, type LayerCoverage, type RideSummary,
 } from '../../api/hooks'
 import { useSettings, useBasket, useUiState, rideMatchesFilters, COVERAGE_SHAPE_COLORS } from '../../store'
+import { SaveToPackDialog } from './SaveToPackDialog'
 import { PillRow } from '../Filters/PillRow'
 
 /** Server-default coverage — the basket preview asks for the shapes, not for a
@@ -74,7 +75,22 @@ export function ListPane({ selectedIds, onSelect, onHover, bounds, onExport, onF
 
     // Basket → new pack: capture the current filter-panel state so the pack's
     // bundled heatmap matches the screen, then jump to the pack's detail.
+    const [pickingPack, setPickingPack] = useState(false)
+    // Basket → existing pack: append the basket's tracks, then open that pack.
+    const saveBasketToPack = async (packId: string, packName: string) => {
+        setPickingPack(false)
+        try {
+            const added = await addRidesToPack(packId, basket.ids)
+            queryClient.invalidateQueries({ queryKey: ['packs'] })
+            setListView('packs')
+            setSelectedPackId(packId)
+            if (added === 0) window.alert(`All basket tracks are already in "${packName}".`)
+        } catch (e) {
+            window.alert(e instanceof Error ? e.message : String(e))
+        }
+    }
     const saveBasketAsPack = async () => {
+        setPickingPack(false)
         const name = window.prompt('Pack name', defaultBundleName(basketRides ?? []))
         if (!name?.trim()) return
         try {
@@ -297,6 +313,14 @@ export function ListPane({ selectedIds, onSelect, onHover, bounds, onExport, onF
 
     return (
         <div className="list-pane">
+            {pickingPack && (
+                <SaveToPackDialog
+                    basketRides={basketRides ?? []}
+                    onNew={saveBasketAsPack}
+                    onPick={saveBasketToPack}
+                    onClose={() => setPickingPack(false)}
+                />
+            )}
             <div className="list-header">
                 <button
                     className={`list-toggle ${listView === 'tracks' && inViewOnly ? 'active' : ''}`}
@@ -486,11 +510,11 @@ export function ListPane({ selectedIds, onSelect, onHover, bounds, onExport, onF
                             </button>
                             <button
                                 className="list-toggle"
-                                onClick={saveBasketAsPack}
-                                title="Save the basket as a named pack — publishable as a refreshable share link"
+                                onClick={() => setPickingPack(true)}
+                                title="Save the basket to an existing pack, or to a new one"
                             >
                                 <Boxes size={12} style={{ verticalAlign: -2, marginRight: 3 }} />
-                                Save as pack…
+                                Save to pack…
                             </button>
                             <button
                                 className="list-toggle active"
@@ -529,7 +553,7 @@ export function ListPane({ selectedIds, onSelect, onHover, bounds, onExport, onF
                         <div className="empty-state" style={{ padding: 16 }}>
                             <p>No packs yet</p>
                             <p style={{ fontSize: 12, marginTop: 8 }}>
-                                Fill the basket with tracks for a trip, then "Save as pack…" —
+                                Fill the basket with tracks for a trip, then "Save to pack…" —
                                 packs publish as live links you can refresh anytime.
                             </p>
                         </div>
