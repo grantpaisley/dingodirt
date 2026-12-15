@@ -204,7 +204,7 @@ async function fetchRide(id: string): Promise<RideDetail> {
     return res.json()
 }
 
-async function fetchRidePoints(id: string): Promise<RidePoint[]> {
+export async function fetchRidePoints(id: string): Promise<RidePoint[]> {
     const res = await fetch(`${API_BASE}/rides/${id}/points`)
     if (!res.ok) throw new Error('Failed to fetch ride points')
     return res.json()

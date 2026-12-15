@@ -115,6 +115,53 @@ export const PALETTES: Record<string, { label: string, colors: RGBA[] }> = {
     },
 }
 
+/** How track lines are drawn. Widths are screen pixels at z10 and below;
+ *  ONE growth factor scales all of them together up to z16 (see
+ *  trackLineGrowth), so the lines keep their proportions as you zoom.
+ *  Defaults chosen in the 2026-12-01 zoom mock-up (design/mockups). */
+export interface TrackLineStyle {
+    /** Selected (and hovered) track: the line itself */
+    linePx: number
+    /** Selected track: boundary on each side of the line */
+    edgePx: number
+    /** Every other track */
+    otherPx: number
+    /** Width multiplier reached at z16 (1 = no growth) */
+    zoomGrowth: number
+    /** The boundary is the line colour darkened by this share (0–0.9) */
+    edgeDarkness: number
+}
+export const DEFAULT_TRACK_LINE: TrackLineStyle =
+    { linePx: 3, edgePx: 0.5, otherPx: 1.5, zoomGrowth: 2, edgeDarkness: 0.25 }
+export const DEFAULT_DIMMED_OPACITY = 0.25
+
+/** The width multiplier at a zoom: 1 up to z10, `growth` from z16. */
+export function trackLineGrowth(zoom: number, growth: number): number {
+    return 1 + (growth - 1) * Math.min(1, Math.max(0, (zoom - 10) / 6))
+}
+
+/// Heart-rate zones — the five-zone model Garmin uses by default: each zone
+/// is a 10% band of maximum heart rate, from 50%.
+export const DEFAULT_MAX_HR = 180
+export const HR_ZONES = [
+    // `ink` is the text colour that reads on the zone colour (4.5:1 or more;
+    // dark ink on the zone-5 red was 3.38:1 in the rendered contrast sweep).
+    { zone: 1, label: 'Warm up', from: 0.5, color: '#a6a6a6', ink: '#1a1810' },
+    { zone: 2, label: 'Easy', from: 0.6, color: '#3b97f3', ink: '#1a1810' },
+    { zone: 3, label: 'Aerobic', from: 0.7, color: '#82c91e', ink: '#1a1810' },
+    { zone: 4, label: 'Threshold', from: 0.8, color: '#f98925', ink: '#1a1810' },
+    { zone: 5, label: 'Maximum', from: 0.9, color: '#d32020', ink: '#ffffff' },
+] as const
+
+/** The zone (0-based index into HR_ZONES) for a heart rate. Below zone 1
+ *  draws as zone 1 — Garmin shows no colour there, a line needs one. */
+export function hrZoneIndex(bpm: number, maxHr: number): number {
+    const share = bpm / maxHr
+    let i = 0
+    while (i < HR_ZONES.length - 1 && share >= HR_ZONES[i + 1].from) i++
+    return i
+}
+
 const ALL_ON = [true, true, true, true, true]
 export const DEFAULT_HR_SCALE: ColourScale =
     { palette: 'thermal', enabled: [...ALL_ON], stops: [108, 126, 145, 163, 172] }
@@ -157,8 +204,16 @@ interface SettingsState {
      *  the filter pills, so hidden classes/owners reset to visible once. */
     pillsMigration2026?: boolean
     /** Opacity of non-highlighted tracks while a highlight context (selection,
-     *  search matches, or the export basket) is active. 0.05–0.6. */
+     *  search matches, or the export basket) is active. 0.05–1, applied as
+     *  is on every ground. The track under the pointer is always full. */
     dimmedOpacity: number
+    /** Track line widths, zoom growth and the selection's boundary shade */
+    trackLine: TrackLineStyle
+    /** One-time migration marker: the 2026-12 track-line defaults (dim 25%,
+     *  no light-ground lift) replace dim values from before them, once. */
+    trackLines2026?: boolean
+    /** Maximum heart rate (bpm) — the base of the five HR zones */
+    maxHr: number
     /** Zoom the map to fit the selection whenever it changes */
     autoZoom: boolean
     /** Show photo dots on the map */
@@ -253,6 +308,10 @@ interface SettingsState {
     setDateTo: (v: string) => void
     setFocusMode: (v: boolean) => void
     setDimmedOpacity: (v: number) => void
+    setTrackLine: (patch: Partial<TrackLineStyle>) => void
+    /** Track-line widths, growth, boundary shade and dim back to defaults */
+    resetTrackLine: () => void
+    setMaxHr: (v: number) => void
     setAutoZoom: (v: boolean) => void
     setShowPhotos: (v: boolean) => void
     toggleShowHeatmap: () => void
@@ -306,7 +365,10 @@ export const useSettings = create<SettingsState>()(
             // blobs that predate the off default lack it and get migrated.
             focusOffDefault2026: true,
             pillsMigration2026: true,
-            dimmedOpacity: 0.2,
+            dimmedOpacity: DEFAULT_DIMMED_OPACITY,
+            trackLine: { ...DEFAULT_TRACK_LINE },
+            trackLines2026: true,
+            maxHr: DEFAULT_MAX_HR,
             autoZoom: false,
             showPhotos: true,
             showHeatmap: false,
@@ -401,6 +463,10 @@ export const useSettings = create<SettingsState>()(
                 set((s) => ({ shapeClasses: { ...s.shapeClasses, [c]: !s.shapeClasses[c] } })),
             toggleGradeKey: (g) =>
                 set((s) => ({ gradeFilter: { ...s.gradeFilter, [g]: !s.gradeFilter[g] } })),
+            setTrackLine: (patch) => set((s) => ({ trackLine: { ...s.trackLine, ...patch } })),
+            resetTrackLine: () =>
+                set({ trackLine: { ...DEFAULT_TRACK_LINE }, dimmedOpacity: DEFAULT_DIMMED_OPACITY }),
+            setMaxHr: (maxHr) => set({ maxHr }),
             setHeatIntensity: (heatIntensity) => set({ heatIntensity }),
             setHeatWidth: (heatWidth) => set({ heatWidth }),
             setHeatZoomScaling: (heatZoomScaling) => set({ heatZoomScaling }),
@@ -476,10 +542,30 @@ export const useSettings = create<SettingsState>()(
                 upgrade('hrScale', 'hrBounds', DEFAULT_HR_SCALE, b => [...b, b[3] + 9])
                 upgrade('speedScale', 'speedBounds', DEFAULT_SPEED_SCALE, b => [0, ...b])
                 upgrade('gradeScale', 'gradeBounds', DEFAULT_GRADE_SCALE, b => [0, ...b])
-                if (typeof merged.dimmedOpacity !== 'number'
-                    || merged.dimmedOpacity < 0.05 || merged.dimmedOpacity > 0.6) {
-                    merged.dimmedOpacity = 0.2
+                // 2026-12 track lines: the dim value used to be lifted on a
+                // light ground (0.2 drew as 0.68). It now draws as stored, so
+                // values from before move onto the new default once.
+                if (!p.trackLines2026) {
+                    merged.dimmedOpacity = DEFAULT_DIMMED_OPACITY
+                    merged.trackLines2026 = true
                 }
+                if (typeof merged.dimmedOpacity !== 'number'
+                    || merged.dimmedOpacity < 0.05 || merged.dimmedOpacity > 1) {
+                    merged.dimmedOpacity = DEFAULT_DIMMED_OPACITY
+                }
+                // Track-line style: every field a finite number in range,
+                // else the default for that field.
+                const tl = (p.trackLine ?? {}) as Partial<TrackLineStyle>
+                const num = (v: unknown, lo: number, hi: number, d: number) =>
+                    typeof v === 'number' && Number.isFinite(v) && v >= lo && v <= hi ? v : d
+                merged.trackLine = {
+                    linePx: num(tl.linePx, 1, 12, DEFAULT_TRACK_LINE.linePx),
+                    edgePx: num(tl.edgePx, 0, 4, DEFAULT_TRACK_LINE.edgePx),
+                    otherPx: num(tl.otherPx, 0.5, 6, DEFAULT_TRACK_LINE.otherPx),
+                    zoomGrowth: num(tl.zoomGrowth, 1, 4, DEFAULT_TRACK_LINE.zoomGrowth),
+                    edgeDarkness: num(tl.edgeDarkness, 0, 0.9, DEFAULT_TRACK_LINE.edgeDarkness),
+                }
+                merged.maxHr = num(p.maxHr, 100, 230, DEFAULT_MAX_HR)
                 // Any string id is allowed (local styles come from the
                 // /styles manifest); ids that no longer resolve fall back to
                 // satellite in mapStyles.resolveBaseStyle, not here.

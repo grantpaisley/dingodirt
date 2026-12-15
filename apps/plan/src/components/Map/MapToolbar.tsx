@@ -661,7 +661,7 @@ export function MapToolbar({ lassoActive, onToggleLasso, drawActive, onToggleDra
                             <div style={{ marginBottom: 4, opacity: 0.8 }}>Dim unhighlighted</div>
                             <input
                                 type="range"
-                                min={0.05} max={0.6} step={0.05}
+                                min={0.05} max={1} step={0.05}
                                 value={dimmedOpacity}
                                 onChange={(e) => setDimmedOpacity(Number(e.target.value))}
                                 title="Opacity of non-highlighted tracks while a selection, search, or the export basket is active"
@@ -734,7 +734,7 @@ export function MapToolbar({ lassoActive, onToggleLasso, drawActive, onToggleDra
 
             <ToolButton
                 icon={<Settings size={ICON_SIZE} />}
-                title="Colour scale boundaries"
+                title="Settings — track lines, heart rate zones, colour scales"
                 active={openPane === 'settings'}
                 onClick={() => toggle('settings')}
             >

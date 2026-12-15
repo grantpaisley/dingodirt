@@ -157,6 +157,28 @@ export function ListPane({ selectedIds, onSelect, onHover, bounds, onExport, onF
         () => (listView === 'basket' ? basketRides : undefined),
         [listView, basketRides],
     )
+    // "Only selected" narrows the list as well as the map: while a selection
+    // exists the list shows exactly the selected tracks. They are fetched by
+    // id, so a selected track outside the viewport or the pills still shows.
+    // With nothing selected the list (like the map) shows everything.
+    const onlySelected = listView === 'tracks' && settings.focusMode && selectedIds.length > 0
+    const { data: selectedRides } = useRidesByIds(onlySelected ? selectedIds : [])
+    const selectedItems = useMemo(() => {
+        if (!onlySelected) return null
+        // The query keeps the previous rows while the next set loads — drop
+        // any that just left the selection so a deselected row goes at once.
+        const chosen = new Set(selectedIds)
+        return (selectedRides ?? [])
+            .filter(r => chosen.has(r.id))
+            // Same route rule as the item list (planned, or no start time)
+            .map(r => ({
+                ...r,
+                item_type: r.kind === 'planned' || !r.started_at ? 'route' : 'track',
+            }) as unknown as ItemSummary)
+    }, [onlySelected, selectedRides, selectedIds])
+    // What the tracks view lists: the selection under "Only selected", else
+    // the pill/viewport-filtered items.
+    const listed = selectedItems ?? items
     const placesRides = useMemo(
         () => (listView === 'places'
             ? (allMeta ?? []).filter(r => rideMatchesFilters(r, settings))
@@ -194,7 +216,7 @@ export function ListPane({ selectedIds, onSelect, onHover, bounds, onExport, onF
     const inBasket = useMemo(() => new Set(basket.ids), [basket.ids])
     // The unified list's ride rows (tracks + routes, never packs) — the set
     // "Select all" and "Add all" operate on.
-    const rideItems = useMemo(() => items.filter(it => it.item_type !== 'pack'), [items])
+    const rideItems = useMemo(() => listed.filter(it => it.item_type !== 'pack'), [listed])
     // Listed rides not yet in the basket — what "add all" would add
     const addableIds = useMemo(
         () => rideItems.map(r => r.id).filter(id => !inBasket.has(id)),
@@ -221,12 +243,12 @@ export function ListPane({ selectedIds, onSelect, onHover, bounds, onExport, onF
             el.scrollIntoView({ block: 'nearest' })
             pendingScrollId.current = null
         }
-    }, [selectedIds, items, rides])
+    }, [selectedIds, listed, rides])
 
     // Click-to-toggle selection: first click selects, second deselects —
     // easy multi-select with no modifier keys. Selection drives highlight,
-    // the detail pane and map emphasis only; the list never refilters or
-    // reorders on selection (only pills change the list).
+    // the detail pane and map emphasis; the list never reorders on selection,
+    // and refilters on it only while "Only selected" is on.
     const handleItemClick = (id: string) => {
         // A ride click leaves any open pack detail — the right pane shows
         // the selection again.
@@ -407,15 +429,17 @@ export function ListPane({ selectedIds, onSelect, onHover, bounds, onExport, onF
                     <span>
                         {listView === 'basket'
                             ? (rides ? `${rides.length} track${rides.length === 1 ? '' : 's'} in basket` : '')
-                            : `${items.length} item${items.length === 1 ? '' : 's'}${anySearch ? ' matching'
-                                : pillsActive ? ' filtered' : inViewOnly ? ' in view' : ''}`}
+                            : onlySelected
+                                ? `${listed.length} selected`
+                                : `${items.length} item${items.length === 1 ? '' : 's'}${anySearch ? ' matching'
+                                    : pillsActive ? ' filtered' : inViewOnly ? ' in view' : ''}`}
                     </span>
                     {listView === 'tracks' && (
                         <span style={{ display: 'flex', gap: 4 }}>
                             <button
                                 className={`list-toggle ${settings.focusMode ? 'active' : ''}`}
                                 onClick={() => settings.setFocusMode(!settings.focusMode)}
-                                title="Only show selected tracks on the map. With nothing selected, everything shows."
+                                title="Only show selected tracks, on the map and in this list. With nothing selected, everything shows."
                             >
                                 <Crosshair size={12} style={{ verticalAlign: -2, marginRight: 3 }} />
                                 Only selected
@@ -571,7 +595,7 @@ export function ListPane({ selectedIds, onSelect, onHover, bounds, onExport, onF
                         // Basket rows keep the plain ride shape; the tracks
                         // view interleaves tracks, routes and packs.
                         ? (rides ?? []).map(r => ({ ...r, item_type: 'track' }) as unknown as ItemSummary)
-                        : items
+                        : listed
                     ).map(item => (
                         <div
                             key={item.id}
