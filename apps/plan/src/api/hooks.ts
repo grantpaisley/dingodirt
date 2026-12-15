@@ -1286,6 +1286,24 @@ export function usePacks(enabled = true) {
     })
 }
 
+export async function fetchPack(id: string): Promise<PackDetailData> {
+    const res = await fetch(`${API_BASE}/packs/${id}`)
+    if (!res.ok) throw new Error(await res.text())
+    return res.json()
+}
+
+/** Append rides to an existing pack, keeping its order and skipping rides it
+ *  already holds. Returns how many were new. Uses PATCH ride_ids (replaces the
+ *  whole ordered list), so it re-reads the pack first. */
+export async function addRidesToPack(id: string, rideIds: string[]): Promise<number> {
+    const pack = await fetchPack(id)
+    const have = pack.rides.map(r => r.id)
+    const seen = new Set(have)
+    const fresh = rideIds.filter(r => !seen.has(r))
+    if (fresh.length > 0) await updatePack(id, { ride_ids: [...have, ...fresh] })
+    return fresh.length
+}
+
 export function usePack(id: string | null) {
     return useQuery({
         queryKey: ['packs', id],
